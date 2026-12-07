@@ -26,7 +26,7 @@ const THEME = {
 
 export class WebGLVideoRenderer {
   private gl: WebGL2RenderingContext | null = null;
-  private canvas2dCtx: CanvasRenderingContext2D | null = null;
+  private canvas2dCtx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null = null;
   private yuvProgram: WebGLProgram | null = null;
   private rgbaProgram: WebGLProgram | null = null;
   private vertexShader: WebGLShader | null = null;
@@ -71,7 +71,7 @@ export class WebGLVideoRenderer {
   };
 
   constructor(
-    private canvas: HTMLCanvasElement,
+    private canvas: HTMLCanvasElement | OffscreenCanvas,
     private placeholderStyle: 'black' | 'no-signal' | 'none' = 'black',
     private logger: Logger
   ) {
@@ -92,9 +92,9 @@ export class WebGLVideoRenderer {
 
   private handleContextRestored = () => {
     this.logger.debug('WebGL context restored. Re-acquiring GL slot.');
-    this.hasGLSlot = WebGLContextPool.acquireGLSlot(this);
+    this.hasGLSlot = !this.isSharedSurface() && WebGLContextPool.acquireGLSlot(this);
     
-    if (this.hasGLSlot) {
+    if (this.isSharedSurface() || this.hasGLSlot) {
       if (this.hasJSSlot) {
         WebGLContextPool.releaseJSSlot(this);
         this.hasJSSlot = false;
@@ -352,21 +352,25 @@ export class WebGLVideoRenderer {
     return this.currentRenderMode;
   }
 
-  private tryInitWebGL(): boolean {
+  private isSharedSurface(): boolean {
+    return typeof OffscreenCanvas !== 'undefined' && this.canvas instanceof OffscreenCanvas;
+  }
+
+  public tryInitWebGL(): boolean {
     if (this.gl || this.canvas2dCtx) {
       return !!this.gl;
     }
 
-    if (WebGLVideoRenderer.webgl2Usable()) {
-      this.hasGLSlot = WebGLContextPool.acquireGLSlot(this);
-      if (this.hasGLSlot) {
+    if (this.isSharedSurface() || WebGLVideoRenderer.webgl2Usable()) {
+      this.hasGLSlot = !this.isSharedSurface() && WebGLContextPool.acquireGLSlot(this);
+      if (this.isSharedSurface() || this.hasGLSlot) {
         this.gl = this.canvas.getContext('webgl2', {
           alpha: false,
           depth: false,
           stencil: false,
           antialias: false,
           premultipliedAlpha: false,
-          preserveDrawingBuffer: true,
+          preserveDrawingBuffer: !this.isSharedSurface(),
           powerPreference: 'high-performance',
         });
       } else {
@@ -384,6 +388,7 @@ export class WebGLVideoRenderer {
         this.hasJSSlot = false;
       }
       this.initWebGL();
+      if (!this.gl) return false;
       this.currentRenderMode = 'webgl';
       return true;
     } else {

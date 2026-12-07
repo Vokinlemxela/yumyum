@@ -16,6 +16,8 @@
  * ```
  */
 
+import { SharedWebGLWall, type WallTileRenderer } from './render/SharedWebGLWall.js';
+export { SharedWebGLWall };
 import { WebGLVideoRenderer } from './render/WebGLVideoRenderer.js';
 import { PCMAudioWorklet } from './render/PCMAudioWorklet.js';
 import { LivePacketQueue, type MediaPacket } from './sync/LivePacketQueue.js';
@@ -136,6 +138,8 @@ export function clampToMaxQualityKind(
 export interface PlayerConfig {
   /** Target canvas element for video rendering */
   canvas: HTMLCanvasElement;
+  /** Optional shared GPU surface for a group of live players. */
+  sharedWebGL?: SharedWebGLWall;
   /** Initial volume level (0.0 — 1.0). Default: 1.0 */
   volume?: number;
   /** Start muted. Default: false */
@@ -220,7 +224,7 @@ export type { IStreamLoader, LoaderFactory, LoaderDeps, LoaderKind, SegmentMeta,
 // ─── Main Player Class ──────────────────────────────────────────────
 
 export class YumYumPlayer {
-  private videoRenderer: WebGLVideoRenderer;
+  private videoRenderer: WebGLVideoRenderer | WallTileRenderer;
   private audioRenderer: PCMAudioWorklet;
   private playbackController: PlaybackController;
   private loaderRegistry: LoaderRegistry;
@@ -348,7 +352,10 @@ export class YumYumPlayer {
     };
 
     // 1. Initialize Video WebGL2 Renderer
-    this.videoRenderer = new WebGLVideoRenderer(config.canvas, config.placeholderStyle || 'black', this.logger.createChild('WebGLVideoRenderer'));
+    const renderLog = this.logger.createChild('WebGLVideoRenderer');
+    const style = config.placeholderStyle ?? 'black';
+    this.videoRenderer = config.sharedWebGL?.attach(config.canvas, style, renderLog)
+      ?? new WebGLVideoRenderer(config.canvas, style, renderLog);
     this.videoRenderer.onFallback = (reason) => {
       this.logger.warn(`YumYumPlayer: render fallback occurred. Reason: ${reason}`);
       this.emit('renderfallback', reason);

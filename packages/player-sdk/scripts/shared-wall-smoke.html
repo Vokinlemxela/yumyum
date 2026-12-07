@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Проверка общего WebGL2</title>
+<pre id="result">Проверка…</pre>
+<script type="module">
+import { SharedWebGLWall } from '../dist/index.js';
+
+const log = { debug() {}, warn() {}, error: console.error };
+const reader = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+const source = new OffscreenCanvas(64, 48);
+const brush = source.getContext('2d');
+const contexts = new Set();
+const getContext = OffscreenCanvas.prototype.getContext;
+OffscreenCanvas.prototype.getContext = function (type, ...args) {
+  const result = getContext.call(this, type, ...args);
+  if (type === 'webgl2' && result) contexts.add(result);
+  return result;
+};
+function check(value, message) {
+  if (!value) throw new Error(message);
+}
+function pixel(canvas) {
+  reader.clearRect(0, 0, 1, 1);
+  reader.drawImage(canvas, 0, 0, 1, 1);
+  return reader.getImageData(0, 0, 1, 1).data;
+}
+function checkColor(canvas, expected) {
+  const rgba = pixel(canvas);
+  check(expected.every((v, i) => Math.abs(rgba[i] - v) < 4), 'RGB ' + rgba + ' != ' + expected);
+}
+async function run(count) {
+  const wall = new SharedWebGLWall();
+  const before = contexts.size;
+  const tiles = Array.from({ length: count }, () => {
+    const canvas = document.createElement('canvas');
+    const tile = wall.attach(canvas, 'black', log);
+    check(tile?.getRenderMode() === 'webgl-shared', 'Expected shared WebGL2');
+    return { canvas, tile };
+  });
+  try {
+    check(contexts.size === before + 1, 'Expected one WebGL2 context');
+    const gl = [...contexts].at(-1);
+    const loss = gl.getExtension('WEBGL_lose_context');
+    const changed = event => new Promise(resolve => gl.canvas.addEventListener(event, resolve, { once: true }));
+    for (let pass = 0; pass < 3; pass++) {
+      const colors = [];
+      for (const [i, { tile }] of tiles.entries()) {
+        const color = [(i * 7 + pass * 61) % 256, (200 + i + pass) % 256, 40 + pass];
+        colors.push(color);
+        brush.fillStyle = 'rgb(' + color.join(',') + ')';
+        brush.fillRect(0, 0, source.width, source.height);
+        const frame = new VideoFrame(source, { timestamp: pass * 66667 });
+        try { tile.renderVideoFrame(frame); } finally { frame.close(); }
+      }
+      tiles.forEach(({canvas}, i) => checkColor(canvas, colors[i]));
+      tiles[0].tile.drawGapPlaceholder();
+      checkColor(tiles[0].canvas, [0, 0, 0]);
+      checkColor(tiles[1].canvas, colors[1]);
+      const width = 32, height = 16;
+      tiles[0].tile.renderYUV({ width, height, yPlane: new Uint8Array(width * height).fill(200),
+        uPlane: new Uint8Array(width * height / 4).fill(128), vPlane: new Uint8Array(width * height / 4).fill(128) });
+      const gray = pixel(tiles[0].canvas);
+      check(tiles[0].canvas.width === width && gray[0] > 160 && Math.abs(gray[0] - gray[2]) < 5, 'YUV / resize');
+      if (pass === 1 && loss) {
+        const lost = changed('webglcontextlost');
+        loss.loseContext();
+        await lost;
+        check(tiles.every(({tile}) => tile.getRenderMode() === 'webgl-lost'), 'Loss telemetry');
+        const restored = changed('webglcontextrestored');
+        await new Promise(resolve => setTimeout(resolve, 100));
+        loss.restoreContext();
+        await restored;
+        check(tiles.every(({tile}) => tile.getRenderMode() === 'webgl-shared'), 'Restore telemetry');
+      }
+    }
+  } finally {
+    tiles.forEach(({tile}) => tile.destroy());
+  }
+  check([...contexts].at(-1).isContextLost(), 'Last tile must release the context');
+}
+try {
+  await run(16);
+  await run(36);
+  document.querySelector('#result').textContent = 'PASS: 16 + 36';
+} catch (err) {
+  document.querySelector('#result').textContent = String(err.stack || err);
+}
+</script>
+</html>
