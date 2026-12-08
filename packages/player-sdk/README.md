@@ -12,6 +12,11 @@ npm install @yumyum-player/core
 
 The package embeds its demux worker and PCM audio worklet as Blob sources. Installing the core supplies both.
 
+## Shared WebGL2 video walls
+
+Create one `SharedWebGLWall` per live grid and pass it as `sharedWebGL` to every `YumYumPlayer` in that grid, starting with the first tile. Each player still owns its visible canvas, so tiles can move, resize and take snapshots independently. Destroy each player when removing its tile. The wall releases its GPU context after the last player detaches. On browsers without shared presentation support, the player uses its existing standalone renderer.
+
+
 ## Quick start
 
 Add a `<canvas></canvas>` to the page, then load a playlist and start playback.

@@ -80,7 +80,9 @@ export class SharedWebGLWall {
       },
       getRenderMode: () => surface.lost ? 'webgl-lost' : 'webgl-shared',
       destroy: () => {
+        if (!attached) return;
         attached = false;
+        output.transferFromImageBitmap(null);
         this.tiles.delete(tile);
         this.releaseIfEmpty();
       },

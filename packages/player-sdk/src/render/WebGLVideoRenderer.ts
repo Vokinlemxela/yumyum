@@ -102,8 +102,7 @@ export class WebGLVideoRenderer {
       this.isFallbackMode = false;
       this.isOverflow = false;
       this.currentRenderMode = 'webgl';
-      this.onRecovered?.();
-      this.gl = null;
+      // The browser restores the same context with an empty set of GPU resources.
       this.yuvProgram = null;
       this.rgbaProgram = null;
       this.vertexShader = null;
@@ -118,6 +117,17 @@ export class WebGLVideoRenderer {
       this.lastHeight = 0;
       this.lastRgbaWidth = 0;
       this.lastRgbaHeight = 0;
+      if (this.isSharedSurface() && this.gl) {
+        this.initWebGL();
+        if (!this.gl) {
+          this.onFallback?.('unavailable');
+          return;
+        }
+      } else {
+        // Standalone players initialize on the next frame, including after overflow.
+        this.gl = null;
+      }
+      this.onRecovered?.();
     } else {
       this.isFallbackMode = true;
       this.isOverflow = true;
@@ -270,8 +280,9 @@ export class WebGLVideoRenderer {
       WebGLContextPool.releaseGLSlot(this);
       this.hasGLSlot = false;
     }
+    this.gl?.getExtension('WEBGL_lose_context')?.loseContext();
     this.gl = null;
-    this.canvas2dCtx = this.canvas.getContext('2d');
+    if (!this.isSharedSurface()) this.canvas2dCtx = this.canvas.getContext('2d');
     this.isFallbackMode = true;
   }
 

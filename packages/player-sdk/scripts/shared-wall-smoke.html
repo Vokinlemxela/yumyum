@@ -43,6 +43,7 @@ async function run(count) {
     const gl = [...contexts].at(-1);
     const loss = gl.getExtension('WEBGL_lose_context');
     const changed = event => new Promise(resolve => gl.canvas.addEventListener(event, resolve, { once: true }));
+    check(loss, 'Context loss test requires WEBGL_lose_context');
     for (let pass = 0; pass < 3; pass++) {
       const colors = [];
       for (const [i, { tile }] of tiles.entries()) {
@@ -56,7 +57,8 @@ async function run(count) {
       tiles.forEach(({canvas}, i) => checkColor(canvas, colors[i]));
       tiles[0].tile.drawGapPlaceholder();
       checkColor(tiles[0].canvas, [0, 0, 0]);
-      checkColor(tiles[1].canvas, colors[1]);
+      if (tiles[1]) checkColor(tiles[1].canvas, colors[1]);
+      if (tiles[1]) check(tiles[1].canvas.toDataURL('image/png').startsWith('data:image/png;base64,'), 'Tile snapshot');
       const width = 32, height = 16;
       tiles[0].tile.renderYUV({ width, height, yPlane: new Uint8Array(width * height).fill(200),
         uPlane: new Uint8Array(width * height / 4).fill(128), vPlane: new Uint8Array(width * height / 4).fill(128) });
@@ -80,9 +82,11 @@ async function run(count) {
   check([...contexts].at(-1).isContextLost(), 'Last tile must release the context');
 }
 try {
+  await run(1);
+  await run(2);
   await run(16);
   await run(36);
-  document.querySelector('#result').textContent = 'PASS: 16 + 36';
+  document.querySelector('#result').textContent = 'PASS: 1 + 2 + 16 + 36';
 } catch (err) {
   document.querySelector('#result').textContent = String(err.stack || err);
 }
