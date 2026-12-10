@@ -448,22 +448,11 @@ export class YumYumPlayer {
       this.logger.createChild('DecoderRegistry')
     );
 
-    // Register active decoders
-    this.decoders.register('h264', new H264Decoder(
-      (f) => this.playbackController.enqueueFrame(f),
-      (err) => this.emit('error', err),
-      this.logger.createChild('H264Decoder'),
-      !!config.sharedWebGL
-    ));
-    this.decoders.register('h265', new HEVCDecoder(
-      (f) => this.playbackController.enqueueFrame(f),
-      (err) => this.emit('error', err),
-      this.logger.createChild('HEVCDecoder'),
-      // When native HEVC is unsupported, delegate to a plugin-registered
-      // software decoder (e.g. @yumyum-player/hevc-wasm registers 'h265-sw').
-      () => this.decoders.get('h265-sw'),
-      config.forceSoftwareHevc ?? false
-    ));
+    // Wall tiles wait for the actual codec. Standalone players retain eager probing.
+    if (!config.sharedWebGL) {
+      this.decoderForPacket('h264');
+      this.decoderForPacket('h265');
+    }
     this.decoders.register('mjpeg', new MJPEGDecoder(
       (f) => this.playbackController.enqueueFrame(f),
       (err) => this.emit('error', err),
@@ -505,7 +494,7 @@ export class YumYumPlayer {
       onMockPacket: (mockPacket, type, pts, isKey) => {
         // Handle local mock stream packets directly
         if (type === 'video') {
-          const decoder = this.decoders.get(this.activeCodec);
+          const decoder = this.decoderForPacket(this.activeCodec);
           if (decoder) {
             decoder.decode(mockPacket, pts, isKey);
           }
@@ -665,6 +654,21 @@ export class YumYumPlayer {
     }
   }
 
+  private decoderForPacket(codec: MediaPacket['codec']) {
+    const existing = this.decoders.get(codec);
+    if (existing || this.lifecycleState === 'DESTROYED') return existing;
+    if (codec !== 'h264' && codec !== 'h265') return;
+
+    const onFrame = (frame: DecodedFrame) => this.playbackController.enqueueFrame(frame);
+    const onError = (error: Error) => this.emit('error', error);
+    const decoder = codec === 'h264'
+      ? new H264Decoder(onFrame, onError, this.logger.createChild('H264Decoder'), !!this.config.sharedWebGL)
+      : new HEVCDecoder(onFrame, onError, this.logger.createChild('HEVCDecoder'),
+          () => this.decoders.get('h265-sw'), this.config.forceSoftwareHevc ?? false);
+    this.decoders.register(codec, decoder);
+    return decoder;
+  }
+
   private decodePacket(packet: MediaPacket) {
     if (packet.type === 'AUDIO' && this.audioDeferred) return;
     if (packet.type === 'VIDEO') {
@@ -672,7 +676,7 @@ export class YumYumPlayer {
       this.activeCodec = packet.codec;
       if (!shouldDecodeFrame(this.getPlaybackRate(), !!packet.isKeyframe)) return;
     }
-    this.decoders.get(packet.codec)?.decode(packet.data, Math.floor(packet.pts * 1_000_000),
+    this.decoderForPacket(packet.codec)?.decode(packet.data, Math.floor(packet.pts * 1_000_000),
       packet.type === 'AUDIO' || !!packet.isKeyframe, packet.parsedCodec, packet.description);
   }
 

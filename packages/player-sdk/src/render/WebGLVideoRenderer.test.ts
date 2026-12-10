@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { WebGLVideoRenderer, YUVFrameData } from './WebGLVideoRenderer.js';
 import { WebGLContextPool } from './WebGLContextPool.js';
-import { YumYumPlayer } from '../index.js';
+import { SharedWebGLWall, YumYumPlayer } from '../index.js';
+import type { MediaPacket } from '../sync/LivePacketQueue.js';
 import { Logger } from '../utils/Logger.js';
 
 describe('WebGLVideoRenderer & WebGLContextPool', () => {
@@ -134,6 +135,40 @@ describe('WebGLVideoRenderer & WebGLContextPool', () => {
     expect(mockGL.getUniformLocation).not.toHaveBeenCalled();
 
     renderer.destroy();
+  });
+
+  it.each(['h264', 'h265'] as const)('only creates the %s decoder used by a wall tile', async codec => {
+    const created = vi.fn();
+    const closed = vi.fn();
+    const probe = vi.fn().mockResolvedValue({ supported: true });
+    vi.stubGlobal('VideoDecoder', class {
+      static isConfigSupported = probe;
+      constructor() { created(); }
+      state = 'configured';
+      configure() {}
+      async flush() {}
+      close = closed;
+    });
+    const player = new YumYumPlayer({ canvas: mockCanvas, sharedWebGL: new SharedWebGLWall() });
+    const internal = player as unknown as { decodePacket(packet: MediaPacket): void };
+    try {
+      player.getTelemetry();
+      expect(created).not.toHaveBeenCalled();
+      expect(probe).not.toHaveBeenCalled();
+      const packet: MediaPacket = { type: 'VIDEO', codec, pts: 0, data: new Uint8Array([1]) };
+      internal.decodePacket(packet);
+      internal.decodePacket(packet);
+      await Promise.resolve();
+      expect(created).toHaveBeenCalledOnce();
+      expect(probe).toHaveBeenCalledTimes(codec === 'h265' ? 1 : 0);
+      player.destroy();
+      expect(closed).toHaveBeenCalledOnce();
+      internal.decodePacket({ type: 'VIDEO', codec: 'h264', pts: 1, data: new Uint8Array([1]) });
+      expect(created).toHaveBeenCalledOnce();
+    } finally {
+      player.destroy();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('keeps a muted live wall silent until an explicit unmute', async () => {
