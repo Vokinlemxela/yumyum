@@ -25,11 +25,27 @@ export interface DecodedFrame {
 
 export type PlaybackState = 'IDLE' | 'PLAYING' | 'PAUSED';
 
+export interface FrameDrops {
+  beforeDecode: number;
+  preroll: number;
+  decimated: number;
+  flushed: number;
+  catchUp: number;
+  late: number;
+  superseded: number;
+  nonIncreasing: number;
+  renderError: number;
+}
+
 export class PlaybackController {
   private frameQueue: DecodedFrame[] = [];
   private state: PlaybackState = 'IDLE';
   private lastRenderedPTS = -1;
   private droppedFramesCount = 0;
+  private readonly frameDrops: FrameDrops = {
+    beforeDecode: 0, preroll: 0, decimated: 0, flushed: 0, catchUp: 0,
+    late: 0, superseded: 0, nonIncreasing: 0, renderError: 0,
+  };
   private renderedFramesCount = 0;
   /**
    * Target media position (s) of an in-progress seek, or null. After a seek the
@@ -154,6 +170,7 @@ export class PlaybackController {
       // A late live GOP may need a long preroll to rebuild decoder references.
       // Release those textures on arrival instead of queuing them for rendering.
       if (frame.data && 'close' in frame.data) frame.data.close();
+      this.frameDrops.preroll++;
       this.droppedFramesCount++;
       return;
     }
@@ -185,6 +202,7 @@ export class PlaybackController {
             this.logger.error('Error closing VideoFrame in targetFps decimation:', err);
           }
         }
+        this.frameDrops.decimated++;
         this.droppedFramesCount++;
         return;
       }
@@ -257,6 +275,8 @@ export class PlaybackController {
   }
 
   public flush() {
+    this.frameDrops.flushed += this.frameQueue.length;
+    this.droppedFramesCount += this.frameQueue.length;
     // Clear and close video frames to avoid memory leaks!
     for (const frame of this.frameQueue) {
       if (frame.data && 'close' in frame.data) {
@@ -287,6 +307,7 @@ export class PlaybackController {
   }
 
   public reportSkippedLiveFrames(count: number) {
+    this.frameDrops.beforeDecode += count;
     this.droppedFramesCount += count;
     const now = performance.now();
     for (let i = 0; i < count; i++) this.droppedFrameTimes.push(now);
@@ -300,6 +321,7 @@ export class PlaybackController {
     return {
       queueLength: this.frameQueue.length,
       droppedFrames: this.droppedFramesCount,
+      frameDrops: { ...this.frameDrops },
       renderedFrames: this.renderedFramesCount,
       decodedFrames: this.decodedFramesCount,
       effectiveFps: this.renderedFrameTimes.length,
@@ -431,6 +453,7 @@ export class PlaybackController {
             }
           }
         }
+        this.frameDrops.catchUp += dropCount;
         this.droppedFramesCount += dropCount;
         for (let d = 0; d < dropCount; d++) this.droppedFrameTimes.push(performance.now());
       }
@@ -507,6 +530,7 @@ export class PlaybackController {
             this.logger.error('Error closing pre-seek VideoFrame:', err);
           }
         }
+        this.frameDrops.preroll++;
         this.droppedFramesCount++;
       }
       if (this.frameQueue.length === 0) {
@@ -565,6 +589,7 @@ export class PlaybackController {
             this.logger.error('Error closing late VideoFrame:', err);
           }
         }
+        this.frameDrops.late++;
         this.droppedFramesCount++;
         this.droppedFrameTimes.push(performance.now());
       } else if (delta > 0.008) {
@@ -574,6 +599,16 @@ export class PlaybackController {
         // Frame is within timing window.
         // Keep pulling, we want the most recent valid frame.
         if (bestFrame) {
+          // One missed refresh can make two adjacent frames due together.
+          // Keep the second for the next refresh only within a bounded grace
+          // period. Never build up a backlog or slow audio-led playback.
+          if (this.duration === Infinity && this.renderFps === undefined && this.playbackRate === 1 &&
+              this.pacedWall?.() && this.sourceFrameInterval && first.pts > bestFrame.pts &&
+              bestFrame.pts > this.lastRenderedPTS &&
+              bestFrame.pts - this.lastRenderedPTS <= this.sourceFrameInterval * 1.25 &&
+              currentClock - bestFrame.pts <= Math.min(.055, this.sourceFrameInterval * 1.35)) break;
+          this.frameDrops.superseded++;
+          this.droppedFramesCount++;
           if (bestFrame.data && 'close' in bestFrame.data) {
             try {
               bestFrame.data.close();
@@ -592,11 +627,16 @@ export class PlaybackController {
         try {
           this.onRenderFrame?.(bestFrame.data);
           this.renderedFrameTimes.push(performance.now());
+          this.renderedFramesCount++;
         } catch (err) {
+          this.frameDrops.renderError++;
+          this.droppedFramesCount++;
           this.logger.error('Error in onRenderFrame:', err);
         }
         this.lastRenderedPTS = bestFrame.pts;
-        this.renderedFramesCount++;
+      } else {
+        this.frameDrops.nonIncreasing++;
+        this.droppedFramesCount++;
       }
 
       // Close after rendering (if closeable, i.e., VideoFrame)

@@ -21,7 +21,8 @@ export { SharedWebGLWall };
 import { WebGLVideoRenderer } from './render/WebGLVideoRenderer.js';
 import { PCMAudioWorklet } from './render/PCMAudioWorklet.js';
 import { LivePacketQueue, type MediaPacket } from './sync/LivePacketQueue.js';
-import { PlaybackController, DecodedFrame } from './sync/PlaybackController.js';
+import { PlaybackController, DecodedFrame, type FrameDrops } from './sync/PlaybackController.js';
+export type { FrameDrops };
 import { StreamLoader } from './network/StreamLoader.js';
 import { LoaderRegistry } from './network/LoaderRegistry.js';
 import { IStreamLoader, LoaderDeps, WallClockRange } from './network/IStreamLoader.js';
@@ -169,6 +170,8 @@ export interface PlayerConfig {
 export interface PlayerTelemetry {
   queueLength: number;
   droppedFrames: number;
+  /** Lifetime drop counters. Only beforeDecode refers to compressed video. */
+  frameDrops?: FrameDrops;
   renderedFrames: number;
   playbackState: string;
   currentPTS: number;

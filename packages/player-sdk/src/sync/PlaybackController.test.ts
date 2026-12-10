@@ -1042,3 +1042,107 @@ it('releases a decoded backlog when a delayed wall resumes at its normal packet 
     c.destroy();
   }
 });
+
+describe('wall presentation accounting', () => {
+  function setup(wall: boolean) {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const paint = vi.fn();
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, wall ? () => ({
+        hasVideoThrough: () => true, playbackFloor: () => undefined,
+      }) : undefined);
+    const push = (pts: number) => {
+      const data = { close: vi.fn() } as unknown as VideoFrame;
+      c.enqueueFrame({ pts, duration: .04, data });
+      return data;
+    };
+    const step = (ms: number) => { now.mockReturnValue(1000 + ms); c['tick'](); };
+    c.start();
+    push(0);
+    step(0);
+    return { c, step, paint, push };
+  }
+
+  it('keeps adjacent frames across a late refresh without accumulating latency', () => {
+    const {c, step, paint, push} = setup(true);
+    try {
+      const a = push(.04), b = push(.08), d = push(.12);
+      step(83);
+      expect(paint).toHaveBeenLastCalledWith(a);
+      expect(b.close).not.toHaveBeenCalled();
+      step(100);
+      expect(paint).toHaveBeenLastCalledWith(b);
+      step(119);
+      expect(paint).toHaveBeenLastCalledWith(d);
+      expect(c.getDiagnostics()).toMatchObject({ renderedFrames:4, droppedFrames:0, queueLength:0 });
+    } finally { c.destroy(); }
+  });
+
+  it.each([false, true])('accounts for replacements, old PTS, flushes and compressed skips (wall %s)', wall => {
+    const {c, step, paint, push} = setup(wall);
+    try {
+      const a = push(.04), b = push(.08), d = push(.12);
+      step(122);
+      expect(paint).toHaveBeenLastCalledWith(d);
+      for (const item of [a,b,d]) expect(item.close).toHaveBeenCalledOnce();
+      const duplicate = push(.12);
+      step(133);
+      expect(duplicate.close).toHaveBeenCalledOnce();
+      push(.16);
+      c.reportSkippedLiveFrames(7);
+      const before = c.getDiagnostics();
+      expect(before).toMatchObject({decodedFrames:6, renderedFrames:2, queueLength:1, droppedFrames:10,
+        frameDrops:{superseded:2, nonIncreasing:1, flushed:0, beforeDecode:7}});
+      c.flush();
+      expect(before.frameDrops.flushed).toBe(0);
+      expect(c.getDiagnostics()).toMatchObject({queueLength:0, droppedFrames:11, frameDrops:{flushed:1}});
+    } finally { c.destroy(); }
+  });
+
+  it('retains latest-due selection on ordinary playback and on a capped wall', () => {
+    for (const wall of [false,true]) {
+      const { c, step, paint, push } = setup(wall);
+      try {
+        push(.04);
+        const b = push(.08);
+        if (wall) c.setLowPower(true);
+        step(83);
+        expect(paint).toHaveBeenLastCalledWith(b);
+      } finally { c.destroy(); }
+    }
+  });
+
+  it('separates output failures, late arrivals and preroll from successful paints', () => {
+    const { c, step, paint, push } = setup(true);
+    try {
+      paint.mockImplementationOnce(() => { throw Error('render failed'); });
+      const failed = push(.04);
+      step(40);
+      const late = push(.08);
+      push(.24);
+      step(240);
+      c.seek(2);
+      const stale = push(1.9);
+      const d = c.getDiagnostics();
+      expect(d).toMatchObject({ decodedFrames:5, renderedFrames:2, droppedFrames:3, queueLength:0,
+        frameDrops:{renderError:1, late:1, preroll:1} });
+      expect(Object.values(d.frameDrops).reduce((a,b) => a+b, 0)).toBe(d.droppedFrames);
+      for (const item of [failed, late, stale]) expect(item.close).toHaveBeenCalledOnce();
+    } finally { c.destroy(); }
+  });
+
+  it('does not trade a sustained refresh shortage for an increasing live delay', () => {
+    const { c, step, push } = setup(true);
+    try {
+      let next = 1;
+      for (let ms=60; ms<=6000; ms+=60) {
+        while (next*40 <= ms+120) push(next++ / 25);
+        step(ms);
+        expect(ms/1000 - c['lastRenderedPTS']).toBeLessThan(.056);
+      }
+      const d = c.getDiagnostics();
+      expect(d.frameDrops.superseded).toBeGreaterThan(0);
+      expect(d.decodedFrames).toBe(d.renderedFrames + d.droppedFrames + d.queueLength);
+    } finally { c.destroy(); }
+  });
+});
