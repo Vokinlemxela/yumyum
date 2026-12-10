@@ -109,3 +109,36 @@ describe('live packet horizon', () => {
     }
   });
 });
+
+describe('delayed contiguous segments on a muted wall', () => {
+  beforeEach(() => vi.useFakeTimers({now:0}));
+  afterEach(() => vi.useRealTimers());
+
+  it.each([true,false])('recovers the previous timeline only with new evidence (burst: %s)', burst => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    try {
+      for (let i=0; i<25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(2400);
+      for (let i=25; i<50; i++) q.push(sample(i));
+      expect(q.playbackFloor(10)).toBeCloseTo(1);
+      vi.advanceTimersByTime(burst ? 50 : 1000);
+      for (let i=50; i<75; i++) q.push(sample(i));
+      vi.advanceTimersByTime(250);
+      expect(q.playbackFloor(10)).toBeCloseTo(burst ? 2.7 : 2.25);
+      expect(q.lastSentPTS).toBeGreaterThan(burst ? 2.8 : 2.35);
+    } finally { q.reset(); }
+  });
+
+  it('keeps a genuine time jump and a reset independent of old data', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    try {
+      for (let i=0; i<25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(3000);
+      q.push(sample(125));
+      expect(q.playbackFloor(10)).toBeCloseTo(5);
+      q.reset();
+      q.push(sample(0));
+      expect(q.playbackFloor(10)).toBeCloseTo(0);
+    } finally { q.reset(); }
+  });
+});

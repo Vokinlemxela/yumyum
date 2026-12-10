@@ -20,6 +20,7 @@ export class LivePacketQueue {
   private audio: MediaPacket[] = [];
   private bytes = 0;
   private anchor: number | undefined;
+  private priorClock?: { anchor: number; until: number };
   private timer: ReturnType<typeof setTimeout> | undefined;
   private waitForKeyframe = false;
   private catchingUp = false;
@@ -31,6 +32,7 @@ export class LivePacketQueue {
     private videoBusy: () => boolean,
     private onDrop: (count: number) => void,
     private onCatchUp: (pts: number) => void,
+    private readonly mutedWall?: () => boolean,
   ) {}
 
   get bufferedBytes(): number { return this.bytes; }
@@ -63,7 +65,22 @@ export class LivePacketQueue {
     }
     const empty = !this.audio.length && !this.video.length;
     if (this.anchor === undefined || (empty && now - this.lastArrival > 1 && Math.abs(packet.pts - this.mediaNow()) > 1)) {
+      // A late but contiguous HLS segment can be followed immediately by the
+      // missing backlog. Keep the old timeline as a candidate, never as a
+      // reason to wait for frames that may not exist after a source outage.
+      const delta = packet.pts - (this.lastSentPTS ?? -Infinity);
+      this.priorClock = this.anchor !== undefined && packet.type === 'VIDEO' &&
+        this.mutedWall?.() && delta > 0 && delta <= .25 && packet.pts < this.mediaNow()
+        ? { anchor: this.anchor, until: now + 1 } : undefined;
       this.anchor = packet.pts - now;
+    }
+    if (this.priorClock) {
+      if (now > this.priorClock.until || packet.type !== 'VIDEO' || !this.mutedWall?.()) {
+        this.priorClock = undefined;
+      } else if (packet.pts >= now + this.priorClock.anchor + DECODE_AHEAD) {
+        this.anchor = this.priorClock.anchor;
+        this.priorClock = undefined;
+      }
     }
     this.lastArrival = now;
     (packet.type === 'VIDEO' ? this.video : this.audio).push(packet);
@@ -140,6 +157,7 @@ export class LivePacketQueue {
     this.video = [];
     this.bytes = 0;
     this.anchor = undefined;
+    this.priorClock = undefined;
     this.waitForKeyframe = false;
     this.catchingUp = false;
     this.lastSentPTS = undefined;

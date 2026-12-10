@@ -254,6 +254,7 @@ export class YumYumPlayer {
       this.audioRenderer.flush();
       this.playbackController.seek(pts);
     },
+    () => !!this.config.sharedWebGL && this.audioDeferred,
   );
   private isInitialized = false;
   /** User-requested mute state, kept separate from the automatic mute applied at non-1x speeds. */
