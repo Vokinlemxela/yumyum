@@ -25,14 +25,14 @@ export class SharedWebGLWall {
   private presentation?: WallSurface;
   private canvases = new Set<HTMLCanvasElement>();
 
-  /** Supply a dedicated, absolutely positioned canvas behind the tiles. Null restores direct output. */
-  setPresentationCanvas(canvas: HTMLCanvasElement | null): boolean {
-    if (canvas && this.presentation?.canvas === canvas) return true;
+  /** Optional second layer enables batched GPU imports with WebGL2 fallback. Null restores direct output. */
+  setPresentationCanvas(canvas: HTMLCanvasElement | null, accelerated?: HTMLCanvasElement): boolean {
+    if (canvas && this.presentation?.canvas === canvas && this.presentation.accelerated === accelerated) return true;
     this.presentation?.destroy();
     this.presentation = undefined;
     if (!canvas) return false;
     try {
-      this.presentation = new WallSurface(canvas);
+      this.presentation = new WallSurface(canvas, accelerated);
       for (const c of this.canvases) this.presentation.add(c);
       this.presentation.layout();
       return true;

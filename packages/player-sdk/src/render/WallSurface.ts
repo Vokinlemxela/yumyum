@@ -1,3 +1,5 @@
+import { ExternalWall } from './ExternalWall.js';
+
 type Rect = [number, number, number, number];
 
 interface Slot {
@@ -19,7 +21,9 @@ export class WallSurface {
   private limit: number;
   private ready = false;
 
-  constructor(readonly canvas: HTMLCanvasElement) {
+  private external?: ExternalWall;
+
+  constructor(readonly canvas: HTMLCanvasElement, readonly accelerated?: HTMLCanvasElement) {
     const gl = canvas.getContext('webgl2', { preserveDrawingBuffer: true, alpha: true,
       antialias: false, stencil: false, depth: false });
     if (!gl) throw Error('WebGL2 unavailable');
@@ -34,6 +38,16 @@ export class WallSurface {
     }
     canvas.ownerDocument.defaultView?.addEventListener('resize', this.layout);
     this.watchResolution();
+    const gpu = canvas.ownerDocument.defaultView?.navigator?.gpu;
+    if (gpu && accelerated && accelerated !== canvas) {
+      this.external = new ExternalWall(accelerated, gpu, () => {
+        if (!this.ready) return;
+        // Do not expose old camera images underneath the transparent GPU layer.
+        gl.scissor(0, 0, canvas.width, canvas.height);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        this.layout();
+      });
+    }
   }
 
   private watchResolution = () => {
@@ -92,6 +106,7 @@ export class WallSurface {
 
   private lost = (e: Event) => {
     e.preventDefault();
+    this.external?.destroy();
     this.ready = false;
     for (const c of this.slots.keys()) this.hide(c);
   };
@@ -129,15 +144,17 @@ export class WallSurface {
     const height = Math.max(1, Math.round(bounds.height * this.ratio));
     if (this.canvas.width !== width) this.canvas.width = width;
     if (this.canvas.height !== height) this.canvas.height = height;
+    this.external?.resize(width, height);
     for (const [c, slot] of this.slots) {
       const next = this.measure(c, bounds);
-      if (slot.rect && slot.rect.some((n, i) => n !== next[i])) this.clear(slot);
+      if (slot.rect && slot.rect.some((n, i) => n !== next[i])) this.clear(c, slot);
       slot.rect = next;
     }
   };
 
-  private clear(slot: Slot) {
+  private clear(c: HTMLCanvasElement, slot: Slot) {
     if (slot.active && slot.rect && this.ready) {
+      this.external?.clear(c, slot.rect);
       this.gl.scissor(...slot.rect);
       this.gl.clear(this.gl.COLOR_BUFFER_BIT);
     }
@@ -146,7 +163,7 @@ export class WallSurface {
   hide(c: HTMLCanvasElement) {
     const slot = this.slots.get(c);
     if (!slot) return;
-    this.clear(slot);
+    this.clear(c, slot);
     slot.active = false;
     c.removeAttribute('data-yum-wall');
     slot.request?.(null);
@@ -166,7 +183,7 @@ export class WallSurface {
       if (!frame.displayWidth || !frame.displayHeight) return false;
       const changed = c.width !== frame.displayWidth || c.height !== frame.displayHeight;
       if (changed || !slot.rect) {
-        this.clear(slot);
+        this.clear(c, slot);
         if (changed) {
           c.width = frame.displayWidth;
           c.height = frame.displayHeight;
@@ -175,17 +192,19 @@ export class WallSurface {
       }
       const rect = slot.rect;
       if (!rect || !rect[2] || !rect[3]) return false;
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-      gl.viewport(...rect);
-      gl.scissor(...rect);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      if (!this.external?.present(c, frame, rect)) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+        gl.viewport(...rect);
+        gl.scissor(...rect);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if ((!slot.active || changed) && gl.getError() !== gl.NO_ERROR) throw Error('Unsupported wall frame');
+      }
       if (!slot.active || changed) {
-        if (gl.getError() !== gl.NO_ERROR) throw Error('Unsupported wall frame');
         output.transferFromImageBitmap(null);
         c.setAttribute('data-yum-wall', '');
         slot.active = true;
       }
-      // Keep no decoded frames alive. Copy only the requested camera, at source size.
+      // Copy only the requested camera, at source size.
       if (slot.request) {
         try {
           const copy = c.ownerDocument.createElement('canvas');
@@ -221,6 +240,7 @@ export class WallSurface {
   }
 
   destroy() {
+    this.external?.destroy();
     this.observer?.disconnect();
     this.resolution?.removeEventListener('change', this.watchResolution);
     this.canvas.ownerDocument.defaultView?.removeEventListener('resize', this.layout);
