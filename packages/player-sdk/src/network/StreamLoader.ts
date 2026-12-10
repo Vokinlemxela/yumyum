@@ -563,12 +563,13 @@ export class StreamLoader implements IStreamLoader, QualitySource {
   }
 
   private async refreshPlaylist(): Promise<void> {
+    const generation = this.loopGeneration;
     if (!this.playlistUrl || this.playlistUrl.startsWith('mock://') || this.playlistUrl.includes('mock://')) return;
     try {
       const response = await fetch(this.playlistUrl, { signal: this.getAbortSignal() });
       if (response.ok) {
         const text = await response.text();
-        this.parseM3U8(text, this.playlistUrl);
+        if (generation === this.loopGeneration) this.parseM3U8(text, this.playlistUrl);
       }
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;
@@ -747,16 +748,6 @@ export class StreamLoader implements IStreamLoader, QualitySource {
       return;
     }
 
-    if (this.isLive && this.segments.length > 0) {
-      const maxBehind = 3;
-      const liveEdgeIndex = Math.max(0, this.segments.length - 1);
-      if (liveEdgeIndex - this.currentSegmentIndex > maxBehind) {
-        const safeTargetIndex = this.liveStartIndex();
-        this.logger.warn(`Live streaming lag detected (currently at ${this.currentSegmentIndex}, latest is ${this.segments.length - 1}). Fast-forwarding to safe buffer index: ${safeTargetIndex}`);
-        this.currentSegmentIndex = safeTargetIndex;
-      }
-    }
-
     if (this.currentSegmentIndex >= this.segments.length) {
       if (this.isMockPlaylist()) {
         this.logger.debug('Mock stream reached end of segments list. Looping back to segment 0.');
@@ -764,6 +755,7 @@ export class StreamLoader implements IStreamLoader, QualitySource {
       } else if (this.isLive) {
         // Refresh live playlist to look for newly appended segments
         await this.refreshPlaylist();
+        if (gen !== this.loopGeneration) return;
 
         if (this.currentSegmentIndex >= this.segments.length) {
           // No new segments are available yet. Poll frequently to minimise
@@ -777,6 +769,19 @@ export class StreamLoader implements IStreamLoader, QualitySource {
         this.isDownloading = false;
         this.logger.debug('Stream download completed (EOF)');
         return;
+      }
+    }
+
+    // A single refresh may add the whole outage window. Choose the edge
+    // before fetching anything: one stale segment would anchor the packet
+    // clock behind the jump and stall playback again at its end.
+    if (this.isLive && this.segments.length > 0) {
+      const maxBehind = 3;
+      const liveEdgeIndex = Math.max(0, this.segments.length - 1);
+      if (liveEdgeIndex - this.currentSegmentIndex > maxBehind) {
+        const safeTargetIndex = this.liveStartIndex();
+        this.logger.warn(`Live streaming lag detected (currently at ${this.currentSegmentIndex}, latest is ${this.segments.length - 1}). Fast-forwarding to safe buffer index: ${safeTargetIndex}`);
+        this.currentSegmentIndex = safeTargetIndex;
       }
     }
 
@@ -864,6 +869,7 @@ export class StreamLoader implements IStreamLoader, QualitySource {
               this.resyncTimestamps.push(now);
               this.logger.warn(`Too many 404s in sequence (${this.consecutiveFailures}). Resyncing to live edge...`);
               await this.refreshPlaylist();
+              if (gen !== this.loopGeneration) return;
               // Jump to the latest available segment (safe buffer edge)
               if (this.segments.length > 0) {
                 this.currentSegmentIndex = this.liveStartIndex();

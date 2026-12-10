@@ -278,6 +278,52 @@ describe('StreamLoader live streams are unaffected by the look-ahead', () => {
     loader.destroy();
   });
 
+  it.each([1, 2, 5, 9])('selects the live edge before sending the first segment after %i new segments', async added => {
+    vi.useFakeTimers();
+    const loader = makeLoader(() => {});
+    const roll = (start: number) => ['#EXTM3U', '#EXT-X-TARGETDURATION:1',
+      ...Array.from({ length: 8 }, (_, i) => `#EXTINF:1,\nsegment_${start + i}.ts`)].join('\n');
+    tracker.playlistText = roll(0);
+    try {
+      await loader.loadPlaylist('https://example.com/live/stream.m3u8');
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(tracker.fetched).toEqual([6, 7]);
+      tracker.playlistText = roll(added);
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(tracker.fetched.slice(2)).toEqual(added === 1 ? [8] : [added + 6, added + 7]);
+      tracker.playlistText = roll(added + 1);
+      await vi.advanceTimersByTimeAsync(800);
+      expect(tracker.fetched.at(-1)).toBe(added + 8);
+    } finally {
+      loader.destroy();
+    }
+  });
+
+  it('ignores a playlist body that arrives after the live session stopped', async () => {
+    vi.useFakeTimers();
+    const loader = makeLoader(() => {});
+    await loader.loadPlaylist('https://example.com/live/stream.m3u8');
+    let finish!: (body: string) => void;
+    const body = new Promise<string>(resolve => { finish = resolve; });
+    const refresh = vi.fn(() => body);
+    const fetchSegment = globalThis.fetch;
+    vi.stubGlobal('fetch', (url: string) => url.endsWith('.m3u8')
+      ? Promise.resolve({ ok: true, text: refresh }) : fetchSegment(url));
+    try {
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(refresh).toHaveBeenCalledOnce();
+      loader.stop();
+      finish(tracker.playlistText + '\n#EXTINF:2,\nsegment_30.ts');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tracker.fetched).toEqual([28, 29]);
+      expect((loader as any).segments).toHaveLength(SEG_COUNT);
+    } finally {
+      loader.destroy();
+    }
+  });
+
   it('throttles HLS live 404-resync rate using a sliding budget and exponential backoff', async () => {
     vi.useFakeTimers();
     
