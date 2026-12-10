@@ -85,3 +85,27 @@ describe('live HLS packet pacing', () => {
     queue.reset();
   });
 });
+
+describe('live packet horizon', () => {
+  it('requires a running clock and video covering the requested position', () => {
+    vi.useFakeTimers({ now: 0 });
+    const queue = new LivePacketQueue(vi.fn(), () => true, vi.fn(), vi.fn());
+    try {
+      expect(queue.hasVideoThrough(0)).toBe(false);
+      for (let i = 0; i <= 25; i++) queue.push(sample(i));
+      expect(queue.hasVideoThrough(.8)).toBe(false);
+      vi.advanceTimersByTime(850);
+      expect(queue.hasVideoThrough(.8)).toBe(true);
+      expect(queue.playbackFloor(1.04)).toBeCloseTo(.8);
+      expect(queue.playbackFloor(10)).toBeCloseTo(.85);
+      vi.advanceTimersByTime(400);
+      expect(queue.hasVideoThrough(1.2)).toBe(false);
+      queue.reset();
+      expect(queue.playbackFloor(1.04)).toBeUndefined();
+      expect(queue.hasVideoThrough(.8)).toBe(false);
+    } finally {
+      queue.reset();
+      vi.useRealTimers();
+    }
+  });
+});

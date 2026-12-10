@@ -35,6 +35,18 @@ export class LivePacketQueue {
 
   get bufferedBytes(): number { return this.bytes; }
 
+  /** Called only for a muted wall, where the paced queue carries video alone. */
+  hasVideoThrough(pts: number): boolean {
+    if (this.anchor === undefined || this.waitForKeyframe || this.mediaNow() < pts) return false;
+    return (this.lastSentPTS ?? -Infinity) >= pts || this.video.some(packet => packet.pts >= pts);
+  }
+
+  /** A late display may recover only up to data that is already decoded. */
+  playbackFloor(tailPTS: number): number | undefined {
+    if (this.anchor === undefined || this.waitForKeyframe) return;
+    return Math.min(this.mediaNow(), tailPTS - DECODE_AHEAD);
+  }
+
   get hasLookahead(): boolean {
     const tail = Math.max(this.video.at(-1)?.pts ?? -Infinity, this.audio.at(-1)?.pts ?? -Infinity);
     return this.anchor !== undefined && tail - this.mediaNow() > FETCH_AHEAD;

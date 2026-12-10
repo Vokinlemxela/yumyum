@@ -985,3 +985,60 @@ describe('PlaybackController signals interval', () => {
   });
 });
 
+
+describe('paced live wall clock', () => {
+  it.each([true, false])('distinguishes a delayed decoder from a gap (packets buffered: %s)', buffered => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const paint = vi.fn();
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => ({ hasVideoThrough:() => buffered, playbackFloor:() => undefined }));
+    c.duration = Infinity;
+    c.start();
+    const frame = (pts: number) => ({ pts, duration: .04, data: { close: vi.fn() } as unknown as VideoFrame });
+    try {
+      c.enqueueFrame(frame(0));
+      c['tick']();
+      const late = Array.from({length:6}, (_, i) => frame((i+1)*.04));
+      for (const f of late) c.enqueueFrame(f);
+      now.mockReturnValue(1800);
+      c['tick']();
+      if (!buffered) {
+        expect(c.getCurrentTime()).toBeCloseTo(.04);
+        return;
+      }
+      expect(c.getCurrentTime()).toBeCloseTo(.8);
+      for (const f of late) expect(f.data.close).toHaveBeenCalledOnce();
+      const fresh = frame(.8);
+      c.enqueueFrame(fresh);
+      c['tick']();
+      expect(paint).toHaveBeenLastCalledWith(fresh.data);
+      expect(c.getDiagnostics().queueLength).toBe(0);
+    } finally {
+      c.destroy();
+    }
+  });
+});
+
+it('releases a decoded backlog when a delayed wall resumes at its normal packet cadence', () => {
+  const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+  const c = new PlaybackController(null, null, null, null, null, undefined, undefined, false,
+    new Logger('test', 'silent'), null, () => ({ hasVideoThrough:() => true, playbackFloor:() => .8 }));
+  c.duration = Infinity;
+  c.start();
+  const frames = Array.from({ length:27 }, (_,i) => ({
+    pts: i / 25, duration:.04, data:{ close:vi.fn() } as unknown as VideoFrame,
+  }));
+  try {
+    c.enqueueFrame(frames[0]);
+    c['tick']();
+    now.mockReturnValue(1040);
+    for (const frame of frames.slice(1)) c.enqueueFrame(frame);
+    c['tick']();
+    expect(c.getCurrentTime()).toBeCloseTo(.8);
+    expect(c.getDiagnostics().queueLength).toBe(6);
+    for (const frame of frames.slice(0,21)) expect(frame.data.close).toHaveBeenCalledOnce();
+    for (const frame of frames.slice(21)) expect(frame.data.close).not.toHaveBeenCalled();
+  } finally {
+    c.destroy();
+  }
+});

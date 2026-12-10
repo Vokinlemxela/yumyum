@@ -440,6 +440,9 @@ export class YumYumPlayer {
         this.qualityController.reportSignals(signals, isLive);
         this.emit('signals', signals);
       },
+      config.sharedWebGL ? () => {
+        if (this.audioDeferred && this.activeLoader?.kind === 'pull') return this.livePackets;
+      } : undefined,
     );
 
     // 4. Initialize Decoders Registry

@@ -1,3 +1,4 @@
+import type { LivePacketQueue } from './LivePacketQueue.js';
 import { Logger } from '../utils/Logger.js';
 import { AudioMasterClock } from '../render/AudioMasterClock.js';
 import { TimingPolicy } from './TimingPolicy.js';
@@ -97,6 +98,7 @@ export class PlaybackController {
     lowPower: boolean | undefined,
     private logger: Logger,
     private onSignals?: ((signals: StreamSignals) => void) | null,
+    private readonly pacedWall?: () => Pick<LivePacketQueue, 'hasVideoThrough' | 'playbackFloor'> | undefined,
   ) {
     this.targetFps = this.configuredTargetFps ?? (lowPower ? 8 : undefined);
     this.renderFps = this.configuredRenderFps ?? this.targetFps;
@@ -449,7 +451,21 @@ export class PlaybackController {
         const exceedsForward = clockDiff > TimingPolicy.LIVE_FORWARD_DEADBAND;
         const exceedsBackward = lastFrameDiff < -(FRAME_LAG_THRESHOLD + TimingPolicy.LIVE_BACKWARD_PADDING);
 
-        if (exceedsForward || exceedsBackward) {
+        // If a previous underrun moved the display clock back, release the
+        // decoded backlog as soon as paced delivery can sustain live playback.
+        if (!exceedsForward && lastFrameDiff > TimingPolicy.CLOCK_RESYNC_THRESHOLD) {
+          const floor = this.pacedWall?.()?.playbackFloor(lastFrame.pts);
+          if (floor !== undefined && floor - currentClock > TimingPolicy.CLOCK_RESYNC_THRESHOLD) {
+            this.mediaStartClock = currentClock = floor;
+            this.playStartTime = nowWall;
+            this.masterClock.setAnchor(floor, nowWall);
+          }
+        }
+
+        // During a display stall, the packet clock can keep advancing while
+        // decoding is delayed. Rewinding to the oldest decoded frame here
+        // permanently adds the entire stall to the wall's latency.
+        if (exceedsForward || (exceedsBackward && !this.pacedWall?.()?.hasVideoThrough(currentClock))) {
           const cooldownElapsed = nowWall - this.lastCorrectionTime;
           // Bypass cooldown for large discontinuities (exceeding CLOCK_RESYNC_THRESHOLD = 150ms)
           const isDiscontinuity = Math.abs(clockDiff) > TimingPolicy.CLOCK_RESYNC_THRESHOLD;
