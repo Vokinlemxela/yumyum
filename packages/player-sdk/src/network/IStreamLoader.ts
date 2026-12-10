@@ -40,6 +40,8 @@ export interface WallClockRange {
  * Dependencies handed to every loader factory. A loader uses only what it needs.
  */
 export interface LoaderDeps {
+  /** Optional budget for one steady-state live HLS request, including its body. */
+  liveRequestTimeoutMs?: number;
   /** Current consumer/renderer ceiling, available before the initial media request. */
   getMaxQualityKind?(): 'main' | 'sub' | null;
   /**

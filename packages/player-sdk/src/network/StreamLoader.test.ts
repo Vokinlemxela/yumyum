@@ -1388,3 +1388,54 @@ describe('initial HLS ceiling', () => {
     }
   });
 });
+
+describe('live wall deadlines', () => {
+  it.each(['playlist', 'segment', 'body', 'stop', 'vod'])('handles a pending %s without cancelling the loader', async stage => {
+    vi.useFakeTimers();
+    const onData = vi.fn();
+    const loader = new StreamLoader({ onData, onError:null, onMockPacket:null, logger:new Logger('test','silent'),
+      liveRequestTimeoutMs: 500 });
+    const url = 'https://example.com/live/index.m3u8';
+    let withheld = false, aborted = 0, manifests = 0;
+    const urls: string[] = [];
+    vi.spyOn(globalThis,'fetch').mockImplementation(async (input,init) => {
+      const playlist = input === url;
+      if (playlist) manifests++;
+      else urls.push(String(input));
+      if (!withheld && (stage === 'playlist' ? playlist && manifests > 1 : !playlist)) {
+        withheld = true;
+        const pending = new Promise<never>((_,reject) => init!.signal!.addEventListener('abort', () => {
+          aborted++; reject(new DOMException('Cancelled','AbortError'));
+        }));
+        if (stage === 'body') return Object.assign(new Response(), { arrayBuffer: () => pending });
+        return pending;
+      }
+      return new Response(playlist ? makePlaylist(stage !== 'vod') : makeTsSegment());
+    });
+    try {
+      await loader.load(url);
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(withheld).toBe(true);
+      if (stage === 'stop') loader.stop();
+      await vi.advanceTimersByTimeAsync(1900);
+      if (stage === 'vod') {
+        expect(aborted).toBe(0);
+        expect(onData).not.toHaveBeenCalled();
+      } else if (stage === 'stop') {
+        expect(aborted).toBe(1);
+        expect(urls).toHaveLength(1);
+      } else {
+        expect(aborted).toBe(1);
+        if (stage === 'playlist') expect(manifests).toBeGreaterThan(2);
+        else expect(urls[0]).toBe(urls[1]);
+        expect(onData).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      loader.destroy();
+      await vi.advanceTimersByTimeAsync(5);
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+});

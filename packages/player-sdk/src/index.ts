@@ -161,6 +161,8 @@ export interface PlayerConfig {
   forceSoftwareHevc?: boolean;
   /** Skip decoded frames to target specific frame rate (e.g. 8 fps). */
   targetFps?: number;
+  /** Bound established live HLS requests on multi-camera walls. Disabled by default. */
+  liveRequestTimeoutMs?: number;
   /** Restrict rendering loop frequency independently (or uses targetFps). */
   renderFps?: number;
   /** Preset to enable economical settings (targetFps=8, renderFps=8, minimal buffer size). */
@@ -473,6 +475,7 @@ export class YumYumPlayer {
 
     // 5. Shared dependencies handed to every stream loader
     this.loaderDeps = {
+      liveRequestTimeoutMs: config.liveRequestTimeoutMs,
       getMaxQualityKind: () => this.qualityController.getMaxQualityKind(),
       onData: (buffer, streaming) => {
         // Direct raw media buffers to the background demuxer worker.

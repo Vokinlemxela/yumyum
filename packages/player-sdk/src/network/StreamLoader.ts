@@ -562,15 +562,39 @@ export class StreamLoader implements IStreamLoader, QualitySource {
     return Math.max(0, last - ((this.segments[last]?.duration ?? 0) >= 4 ? 0 : 1));
   }
 
+  // A few slow cameras can occupy every HTTP/1.1 connection on the origin.
+  // Cancel only this attempt and retry once at the back of the browser queue.
+  private async liveRead<T>(url: string, read: (response: Response) => Promise<T>): Promise<T> {
+    const parent = this.getAbortSignal();
+    const budget = this.deps.liveRequestTimeoutMs;
+    if (!this.isLive || !budget || !Number.isFinite(budget) || budget <= 0) {
+      return read(await fetch(url, { signal: parent }));
+    }
+    for (let attempt = 0; ; attempt++) {
+      parent.throwIfAborted();
+      const child = new AbortController();
+      const cancel = () => child.abort();
+      parent.addEventListener('abort', cancel, { once:true });
+      const timer = setTimeout(cancel, budget * (attempt + 1));
+      try {
+        const response = await fetch(url, { signal: child.signal });
+        return await read(response);
+      } catch (error) {
+        if (parent.aborted || !child.signal.aborted) throw error;
+        if (attempt) throw new Error('Live HLS request timed out');
+      } finally {
+        clearTimeout(timer);
+        parent.removeEventListener('abort', cancel);
+      }
+    }
+  }
+
   private async refreshPlaylist(): Promise<void> {
     const generation = this.loopGeneration;
     if (!this.playlistUrl || this.playlistUrl.startsWith('mock://') || this.playlistUrl.includes('mock://')) return;
     try {
-      const response = await fetch(this.playlistUrl, { signal: this.getAbortSignal() });
-      if (response.ok) {
-        const text = await response.text();
-        if (generation === this.loopGeneration) this.parseM3U8(text, this.playlistUrl);
-      }
+      const text = await this.liveRead(this.playlistUrl, async res => res.ok ? res.text() : null);
+      if (text !== null && generation === this.loopGeneration) this.parseM3U8(text, this.playlistUrl);
     } catch (err: unknown) {
       if (err instanceof Error && err.name === 'AbortError') return;
       this.logger.error('Failed to refresh live playlist:', err);
@@ -797,12 +821,10 @@ export class StreamLoader implements IStreamLoader, QualitySource {
     } else {
       try {
         const startTime = performance.now();
-        const res = await fetch(activeSegment.url, { signal: this.getAbortSignal() });
+        const buffer = await this.liveRead(activeSegment.url, async res => res.ok ? res.arrayBuffer() : null);
         let isValid = false;
-        let buffer: ArrayBuffer | null = null;
 
-        if (res.ok) {
-          buffer = await res.arrayBuffer();
+        if (buffer) {
           const uint8 = new Uint8Array(buffer);
           if (this.isValidSegment(uint8)) {
             isValid = true;
