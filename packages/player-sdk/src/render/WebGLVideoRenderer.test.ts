@@ -136,6 +136,28 @@ describe('WebGLVideoRenderer & WebGLContextPool', () => {
     renderer.destroy();
   });
 
+  it('keeps a muted live wall silent until an explicit unmute', async () => {
+    const player = new YumYumPlayer({ canvas: mockCanvas, muted: true, deferMutedAudio: true });
+    const internal = player as unknown as {
+      lifecycleState: string;
+      isInitialized: boolean;
+      audioRenderer: { resume(): Promise<void> };
+      playbackController: { start(): void };
+    };
+    const resume = vi.spyOn(internal.audioRenderer, 'resume').mockResolvedValue();
+    vi.spyOn(internal.playbackController, 'start').mockImplementation(() => {});
+    try {
+      internal.lifecycleState = 'LOADED';
+      internal.isInitialized = true;
+      await player.play();
+      await player.unlockAudio();
+      player.setVolume(0.5);
+      expect(resume).not.toHaveBeenCalled();
+      player.mute(false);
+      expect(resume).toHaveBeenCalledOnce();
+    } finally { player.destroy(); }
+  });
+
   it('preserves Auto and the caller ceiling across overflow and context restoration', () => {
     const player = new YumYumPlayer({ canvas: mockCanvas });
     player.setQualityMode('auto');

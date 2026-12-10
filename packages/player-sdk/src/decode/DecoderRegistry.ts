@@ -164,6 +164,7 @@ export abstract class BaseVideoDecoder implements IBaseDecoder {
 
   protected decodeCount = 0;
   protected outputCount = 0;
+  protected acceleration: HardwareAcceleration = 'prefer-hardware';
 
   /**
    * Timestamps (microseconds, matching EncodedVideoChunk.timestamp) of chunks
@@ -230,7 +231,7 @@ export abstract class BaseVideoDecoder implements IBaseDecoder {
     try {
       const config: VideoDecoderConfig = {
         codec: this.currentCodec,
-        hardwareAcceleration: 'prefer-hardware',
+        hardwareAcceleration: this.acceleration,
         optimizeForLatency: true,
       };
       if (this.currentDescription) {
@@ -278,7 +279,8 @@ export class H264Decoder extends BaseVideoDecoder {
   constructor(
     onFrame: (frame: DecodedFrame) => void,
     onError: (error: Error) => void,
-    logger: Logger
+    logger: Logger,
+    private readonly retrySoftware = false,
   ) {
     super(onFrame, onError, logger, 'avc1.42e01e');
     if (this.hasWebCodecsSupport) {
@@ -293,8 +295,19 @@ export class H264Decoder extends BaseVideoDecoder {
     return !this.hasWebCodecsSupport || this.recoveryAttempts > this.MAX_RECOVERY_ATTEMPTS;
   }
 
+  get prefersSoftware(): boolean { return this.acceleration === 'prefer-software'; }
+
   protected attemptRecovery(error?: any) {
     if (this.isDestroyed) return;
+    // A saturated hardware decoder can reject a valid H.264 profile. Retry
+    // the same SPS once on the CPU before trying alternative profiles.
+    if (this.retrySoftware && !this.outputCount && !this.prefersSoftware) {
+      this.acceleration = 'prefer-software';
+      if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+      this.keyframeTimestamps.clear();
+      this.setupNativeDecoder('H264');
+      return;
+    }
     this.recoveryAttempts++;
 
     this.failedCodecs.add(this.currentCodec);

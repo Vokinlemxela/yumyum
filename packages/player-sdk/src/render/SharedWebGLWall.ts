@@ -19,6 +19,8 @@ interface Surface {
 
 /** One shader pipeline per wall. Each visible canvas owns its last presented bitmap. */
 export class SharedWebGLWall {
+  constructor(private readonly options: { directVideoFrames?: boolean } = {}) {}
+
   private surface?: Surface;
   private unavailable = false;
   private tiles = new Set<WallTileRenderer>();
@@ -52,6 +54,35 @@ export class SharedWebGLWall {
       return;
     }
     let attached = true;
+    let generation = 0;
+    let pending = false;
+    let primed = false;
+    let direct = !!this.options.directVideoFrames && typeof createImageBitmap === 'function' && typeof VideoFrame !== 'undefined';
+
+    // Chrome can present a decoded frame without an intermediate RGBA draw.
+    // The caller closes its VideoFrame immediately. Never queue conversions
+    // or let an old completion overwrite a gap, a replacement or a YUV frame.
+    const submit = (frame: VideoFrame) => {
+      const ticket = ++generation;
+      pending = true;
+      try {
+        void createImageBitmap(frame).then(bitmap => {
+          try {
+            if (attached && !surface.lost && ticket === generation) {
+              if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+              if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+              output.transferFromImageBitmap(bitmap);
+            }
+          } finally {
+            bitmap.close();
+          }
+        }).catch(() => { direct = false; }).finally(() => { pending = false; });
+        return true;
+      } catch {
+        direct = pending = false;
+        return false;
+      }
+    };
     const present = () => {
       if (canvas.width !== surface.canvas.width) canvas.width = surface.canvas.width;
       if (canvas.height !== surface.canvas.height) canvas.height = surface.canvas.height;
@@ -65,16 +96,27 @@ export class SharedWebGLWall {
     const tile: WallTileRenderer = {
       renderVideoFrame(frame) {
         if (!attached || surface.lost) return;
+        // Synchronous first paint preserves the player readiness contract.
+        if (primed && direct && frame instanceof VideoFrame) {
+          if (!pending && submit(frame)) return;
+          // If conversion has not completed by the next frame, keep playing
+          // synchronously instead of accumulating work or freezing the tile.
+        }
+        generation++;
         surface.renderer.renderVideoFrame(frame);
         present();
+        primed = true;
       },
       renderYUV(frame) {
         if (!attached || surface.lost) return;
+        generation++;
         surface.renderer.renderYUV(frame);
         present();
       },
       drawGapPlaceholder() {
         if (!attached || style === 'none') return;
+        generation++;
+        primed = false;
         // Clearing the presentation surface preserves this tile's intrinsic size.
         output.transferFromImageBitmap(null);
       },

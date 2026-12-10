@@ -29,8 +29,8 @@ function checkColor(canvas, expected) {
   const rgba = pixel(canvas);
   check(expected.every((v, i) => Math.abs(rgba[i] - v) < 4), 'RGB ' + rgba + ' != ' + expected);
 }
-async function run(count) {
-  const wall = new SharedWebGLWall();
+async function run(count, directVideoFrames = false) {
+  const wall = new SharedWebGLWall({ directVideoFrames });
   const before = contexts.size;
   const tiles = Array.from({ length: count }, () => {
     const canvas = document.createElement('canvas');
@@ -53,6 +53,13 @@ async function run(count) {
         brush.fillRect(0, 0, source.width, source.height);
         const frame = new VideoFrame(source, { timestamp: pass * 66667 });
         try { tile.renderVideoFrame(frame); } finally { frame.close(); }
+      }
+      if (directVideoFrames) {
+        const until = performance.now() + 3000;
+        while (performance.now() < until && tiles.some(({canvas}, i) => {
+          const rgba = pixel(canvas);
+          return colors[i].some((v, channel) => Math.abs(rgba[channel] - v) >= 4);
+        })) await new Promise(resolve => requestAnimationFrame(resolve));
       }
       tiles.forEach(({canvas}, i) => checkColor(canvas, colors[i]));
       tiles[0].tile.drawGapPlaceholder();
@@ -86,7 +93,9 @@ try {
   await run(2);
   await run(16);
   await run(36);
-  document.querySelector('#result').textContent = 'PASS: 1 + 2 + 16 + 36';
+  await run(36, true);
+  await run(72, true);
+  document.querySelector('#result').textContent = 'PASS: 1 + 2 + 16 + 36, direct 36 + 72';
 } catch (err) {
   document.querySelector('#result').textContent = String(err.stack || err);
 }

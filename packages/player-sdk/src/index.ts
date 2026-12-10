@@ -144,6 +144,8 @@ export interface PlayerConfig {
   volume?: number;
   /** Start muted. Default: false */
   muted?: boolean;
+  /** Defer Web Audio and audio decoding while a live wall tile is muted. */
+  deferMutedAudio?: boolean;
   /** Placeholder style when frame gap / signal loss is detected. Default: 'black' */
   placeholderStyle?: 'black' | 'no-signal' | 'none';
   /** Isolated instance logging level. Default: 'silent' */
@@ -253,6 +255,10 @@ export class YumYumPlayer {
   private isInitialized = false;
   /** User-requested mute state, kept separate from the automatic mute applied at non-1x speeds. */
   private userMuted = false;
+
+  private get audioDeferred(): boolean {
+    return !!this.config.deferMutedAudio && this.userMuted;
+  }
 
   private lifecycleState: PlayerLifecycleState = 'IDLE';
   /**
@@ -446,7 +452,8 @@ export class YumYumPlayer {
     this.decoders.register('h264', new H264Decoder(
       (f) => this.playbackController.enqueueFrame(f),
       (err) => this.emit('error', err),
-      this.logger.createChild('H264Decoder')
+      this.logger.createChild('H264Decoder'),
+      !!config.sharedWebGL
     ));
     this.decoders.register('h265', new HEVCDecoder(
       (f) => this.playbackController.enqueueFrame(f),
@@ -463,8 +470,8 @@ export class YumYumPlayer {
       this.logger.createChild('MJPEGDecoder')
     ));
     this.decoders.register('aac', new AACDecoder(
-      (l, r, sr, pts) => this.audioRenderer.feedPCM(l, r, sr, pts),
-      (adtsBuffer, pts) => this.audioRenderer.decodeAndFeed(adtsBuffer, pts),
+      (l, r, sr, pts) => { if (!this.audioDeferred) this.audioRenderer.feedPCM(l, r, sr, pts); },
+      (adtsBuffer, pts) => { if (!this.audioDeferred) this.audioRenderer.decodeAndFeed(adtsBuffer, pts); },
       this.logger.createChild('AACDecoder')
     ));
 
@@ -502,7 +509,7 @@ export class YumYumPlayer {
           if (decoder) {
             decoder.decode(mockPacket, pts, isKey);
           }
-        } else if (type === 'audio') {
+        } else if (type === 'audio' && !this.audioDeferred) {
           // Direct PCM play injection for mock audio
           const pcmFloat = new Float32Array(mockPacket.buffer);
           this.audioRenderer.feedPCM(pcmFloat);
@@ -659,6 +666,7 @@ export class YumYumPlayer {
   }
 
   private decodePacket(packet: MediaPacket) {
+    if (packet.type === 'AUDIO' && this.audioDeferred) return;
     if (packet.type === 'VIDEO') {
       if (packet.codec === 'aac') return;
       this.activeCodec = packet.codec;
@@ -715,6 +723,7 @@ export class YumYumPlayer {
             this.playbackController.seek(pts);
             return;
           }
+          if (type === 'AUDIO' && this.audioDeferred) return;
           if (type === 'VIDEO' || type === 'AUDIO') {
             if (this.activeLoader?.kind === 'pull' && this.getDuration() === Infinity) {
               this.livePackets.push(e.data);
@@ -885,7 +894,7 @@ export class YumYumPlayer {
     // AbortError. Awaiting it here would abort the whole play() — and thus video
     // — for muted autoplay (allowed by policy). Audio re-resumes on the next
     // gesture (see setVolume/setMuted/setPlaybackRate, which also call resume()).
-    void this.audioRenderer.resume().catch((err) => {
+    if (!this.audioDeferred) void this.audioRenderer.resume().catch((err) => {
       this.logger.debug('Failed to resume audioRenderer in play():', err);
     });
     this.playbackController.start();
@@ -952,7 +961,7 @@ export class YumYumPlayer {
    */
   public setVolume(volume: number): void {
     this.audioRenderer.setVolume(volume);
-    if (volume > 0) {
+    if (volume > 0 && !this.audioDeferred) {
       this.audioRenderer.resume().catch((err) => {
         this.logger.debug('Failed to resume audioRenderer in setVolume:', err);
       });
@@ -967,6 +976,10 @@ export class YumYumPlayer {
   public mute(isMuted: boolean): void {
     this.userMuted = isMuted;
     this.audioRenderer.mute(isMuted);
+    if (this.audioDeferred && this.audioRenderer.state === 'running') {
+      this.audioRenderer.flush();
+      void this.audioRenderer.suspend().catch(err => this.logger.debug('Audio suspension failed:', err));
+    }
     if (!isMuted && this.audioRenderer.state !== 'running') {
       // Re-resume the AudioContext if it got suspended (e.g. Safari policy).
       // This is a no-op if the context is already running.
@@ -1048,6 +1061,8 @@ export class YumYumPlayer {
           ? 'WASM Fallback'
           : this.activeCodec === 'mjpeg'
           ? 'ImageBitmap (CPU)'
+          : this.activeCodec === 'h264' && (this.decoders.get('h264') as H264Decoder | undefined)?.prefersSoftware
+          ? 'WebCodecs (prefer-software)'
           : 'WebCodecs (GPU)',
       lastError: this.lastError ? this.lastError.message : undefined,
       throughputKbps: this.lastSignals?.throughputKbps,
@@ -1108,6 +1123,7 @@ export class YumYumPlayer {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
     const unlock = async (e: Event) => {
+      if (this.audioDeferred) return;
       if (this.lifecycleState === 'DESTROYED') {
         cleanup();
         return;
@@ -1147,6 +1163,7 @@ export class YumYumPlayer {
    * Host applications can call this in their click/pointer/key handlers.
    */
   public async unlockAudio(): Promise<void> {
+    if (this.audioDeferred) return;
     this.logger.info('Explicit unlockAudio() triggered');
     await this.audioRenderer.resume();
   }
