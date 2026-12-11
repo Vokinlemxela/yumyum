@@ -15,6 +15,116 @@ describe('live HLS packet pacing', () => {
   beforeEach(() => vi.useFakeTimers({ now: 0 }));
   afterEach(() => vi.useRealTimers());
 
+  it('only skips complete non-reference AVC samples on a busy muted wall', () => {
+    const delta = { ...sample(1), description: Uint8Array.of(1, 100, 0, 31, 255, 225, 0),
+      data: Uint8Array.of(0, 0, 0, 2, 1, 128) };
+    const test = (packet: MediaPacket, busy = true, wall = true) => {
+      const sent = vi.fn(), skipped = vi.fn();
+      const q = new LivePacketQueue(sent, () => busy, skipped, vi.fn(), () => wall);
+      try {
+        q.push(packet);
+        busy = false;
+        vi.advanceTimersByTime(40);
+        expect(q.bufferedBytes).toBe(0);
+        expect(sent.mock.calls.length + skipped.mock.calls.length).toBe(1);
+        return skipped.mock.calls.length;
+      } finally { q.reset(); }
+    };
+    expect(test(delta)).toBe(1);
+    expect(test(delta, false)).toBe(0);
+    expect(test(delta, true, false)).toBe(0);
+    expect(test({ ...delta, isKeyframe: true })).toBe(0);
+    expect(test({ ...delta, codec: 'h265' })).toBe(0);
+    expect(test({ ...delta, description: undefined })).toBe(0);
+    for (const width of [1, 2, 3, 4]) {
+      const description = delta.description.slice();
+      description[4] = 0xfc | (width - 1);
+      expect(test({ ...delta, description, data: delta.data.slice(4 - width) })).toBe(width === 3 ? 0 : 1);
+    }
+    expect(test({ ...delta, data: Uint8Array.of(...delta.data, ...delta.data) })).toBe(1);
+    for (const tail of [[0], [0, 0, 0, 0], [0, 0, 0, 3, 1, 128], [0, 0, 0, 2, 0x41, 128],
+      [0, 0, 0, 2, 0x67, 128], [0, 0, 0, 2, 0x65, 128], [0xff, 0xff, 0xff, 0xff]]) {
+      expect(test({ ...delta, data: Uint8Array.of(...delta.data, ...tail) })).toBe(0);
+    }
+  });
+
+  it('stops trimming automatically after a brief burst and immediately on reset or unmute', () => {
+    let busy = true, muted = true;
+    const sent = vi.fn();
+    const q = new LivePacketQueue(sent, () => busy, vi.fn(), vi.fn(), () => muted);
+    const packet = { ...sample(1), description: Uint8Array.of(1, 100, 0, 31, 255, 225, 0),
+      data: Uint8Array.of(0, 0, 0, 2, 1, 128) };
+    try {
+      expect(q.canShowTrimmedFrame(0)).toBe(false);
+      q.push(packet);
+      busy = false;
+      vi.advanceTimersByTime(20);
+      expect(q.canShowTrimmedFrame(.04)).toBe(true);
+      expect(q.canShowTrimmedFrame(-.45)).toBe(false);
+      q.push(packet);
+      expect(sent).not.toHaveBeenCalled();
+      muted = false;
+      q.push(packet);
+      expect(sent).toHaveBeenCalledOnce();
+      muted = true;
+      vi.advanceTimersByTime(120);
+      q.push(packet);
+      expect(sent).toHaveBeenCalledTimes(2);
+      busy = true;
+      q.push(packet);
+      q.reset();
+      expect(q.canShowTrimmedFrame(.04)).toBe(false);
+      busy = false;
+      q.push(packet);
+      expect(sent).toHaveBeenCalledTimes(3);
+    } finally { q.reset(); }
+  });
+
+  it('preserves references when a muted wall decoder has capacity for 20 of 25 frames/s', () => {
+    const sent: number[] = [];
+    const drop = vi.fn(), seek = vi.fn();
+    let pending = 0;
+    const q = new LivePacketQueue(p => {
+      sent.push(Math.round(p.pts * 25));
+      pending++;
+    }, () => pending >= 4, drop, seek, () => true);
+    const timer = setInterval(() => { if (pending) pending--; }, 50);
+    try {
+      for (let i = 0; i < 250; i++) q.push({
+        ...sample(i), isKeyframe: i % 50 === 0,
+        description: Uint8Array.of(1, 100, 0, 31, 255, 225, 0),
+        data: Uint8Array.of(0, 0, 0, 2, i % 2 ? 0x01 : 0x41, 0x80),
+      });
+      vi.advanceTimersByTime(10000);
+      expect(sent.filter(i => !(i % 2))).toHaveLength(125);
+      expect(sent.length).toBeGreaterThanOrEqual(190);
+      expect(sent.length + drop.mock.calls.reduce((sum, [n]) => sum + n, 0)).toBe(250);
+      expect(q.bufferedBytes).toBe(0);
+      expect(seek).not.toHaveBeenCalled();
+    } finally { clearInterval(timer); q.reset(); }
+  });
+
+  it('cuts a delayed run of references only when the next IDR enters the decode window', () => {
+    let busy = false;
+    const sent: number[] = [];
+    const seek = vi.fn();
+    const q = new LivePacketQueue(p => sent.push(p.pts), () => busy, vi.fn(), seek, () => true);
+    try {
+      q.push(sample(0));
+      vi.advanceTimersByTime(720);
+      busy = true;
+      q.push({ ...sample(17), description: Uint8Array.of(1, 100, 0, 31, 255, 225, 0),
+        data: Uint8Array.of(0, 0, 0, 2, 1, 128) });
+      for (let i = 18; i <= 25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(70);
+      busy = false;
+      vi.advanceTimersByTime(50);
+      expect(sent).toEqual([0, 1]);
+      expect(seek).not.toHaveBeenCalled();
+      expect(q.bufferedBytes).toBe(0);
+    } finally { q.reset(); }
+  });
+
   it('feeds a ten-second burst at camera cadence with a bounded decode lead for both tracks', () => {
     const video: number[] = [], audio: number[] = [];
     const onDrop = vi.fn();

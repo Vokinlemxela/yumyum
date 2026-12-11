@@ -114,7 +114,7 @@ export class PlaybackController {
     lowPower: boolean | undefined,
     private logger: Logger,
     private onSignals?: ((signals: StreamSignals) => void) | null,
-    private readonly pacedWall?: () => Pick<LivePacketQueue, 'hasVideoThrough' | 'playbackFloor'> | undefined,
+    private readonly pacedWall?: () => Pick<LivePacketQueue, 'hasVideoThrough' | 'playbackFloor' | 'canShowTrimmedFrame'> | undefined,
   ) {
     this.targetFps = this.configuredTargetFps ?? (lowPower ? 8 : undefined);
     this.renderFps = this.configuredRenderFps ?? this.targetFps;
@@ -585,10 +585,11 @@ export class PlaybackController {
       // A busy decoder can deliver every frame just past the normal deadline.
       // Use only its newest frame for this refresh, without moving the live clock.
       const late = delta < -FRAME_LAG_THRESHOLD;
-      const wallFallback = late && this.frameQueue.length === 1 &&
-        delta >= -TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE && first.pts > this.lastRenderedPTS &&
-        this.duration === Infinity && this.renderFps === undefined && this.playbackRate === 1 &&
-        this.pacedWall?.()?.hasVideoThrough(currentClock);
+      const wall = late && this.frameQueue.length === 1 && first.pts > this.lastRenderedPTS &&
+        this.duration === Infinity && this.renderFps === undefined && this.playbackRate === 1
+        ? this.pacedWall?.() : undefined;
+      const wallFallback = wall && (delta >= -TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE ||
+        wall.canShowTrimmedFrame(first.pts)) && wall.hasVideoThrough(currentClock);
       if (late && !first.isKeyframe && !wallFallback) {
         // Frame is too late! Drop it without rendering
         const dropped = this.frameQueue.shift()!;

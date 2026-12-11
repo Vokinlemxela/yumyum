@@ -15,9 +15,28 @@ export interface MediaPacket {
 const DECODE_AHEAD = TimingPolicy.LIVE_DECODE_AHEAD;
 const FETCH_AHEAD = 1.5;
 const WALL_PACKET_LAG = 0.5;
+// Keep a short window across decoder dequeues. A single free slot does not
+// mean a full queue can sustain the source rate again.
+const WALL_TRIM_MS = 100;
 const MAX_KEY_WAIT = 2;
 const MAX_BYTES = 32 * 1024 * 1024;
 const MAX_PACKETS = 4096;
+
+/** Only drop an entire AVC sample if every length-prefixed NAL is a
+ * non-reference, non-IDR slice. Preserve parameter sets and unknown layouts. */
+function disposableAVC({ codec, data, description, isKeyframe }: MediaPacket): boolean {
+  if (isKeyframe || codec !== 'h264' || !description || description.length < 7 || description[0] !== 1) return false;
+  const prefix = (description[4] & 3) + 1;
+  if (prefix === 3 || !data.length) return false;
+  for (let pos = 0; pos < data.length;) {
+    if (pos + prefix > data.length) return false;
+    let size = 0;
+    for (let i = 0; i < prefix; i++) size = size * 256 + data[pos++];
+    if (size < 2 || pos + size > data.length || data[pos] !== 0x01) return false;
+    pos += size;
+  }
+  return true;
+}
 
 export class LivePacketQueue {
   private video: MediaPacket[] = [];
@@ -29,6 +48,7 @@ export class LivePacketQueue {
   private waitForKeyframe = false;
   private catchingUp = false;
   private wallKeyDeadline?: number;
+  private lastTrim = -Infinity;
   private lastArrival = 0;
   public lastSentPTS: number | undefined;
 
@@ -41,6 +61,13 @@ export class LivePacketQueue {
   ) {}
 
   get bufferedBytes(): number { return this.bytes; }
+
+  /** An isolated decoded reference may be the only fresh picture available.
+   * Bound its age against the packet clock, independent of display drift. */
+  canShowTrimmedFrame(pts: number): boolean {
+    const now = performance.now();
+    return now - this.lastTrim < WALL_PACKET_LAG * 1000 && this.mediaNow(now) - pts < WALL_PACKET_LAG;
+  }
 
   /** Called only for a muted wall, where the paced queue carries video alone. */
   hasVideoThrough(pts: number): boolean {
@@ -59,7 +86,7 @@ export class LivePacketQueue {
     return this.anchor !== undefined && tail - this.mediaNow() > FETCH_AHEAD;
   }
 
-  private mediaNow() { return performance.now() / 1000 + (this.anchor ?? 0); }
+  private mediaNow(now = performance.now()) { return now / 1000 + (this.anchor ?? 0); }
 
   push(packet: MediaPacket) {
     const now = performance.now() / 1000;
@@ -125,14 +152,22 @@ export class LivePacketQueue {
   /** Stop feeding stale deltas while the decoder drains. Resume in decode
    * order at a recent IDR, including the following packets needed for B-frame
    * reordering. A healthy decoder then continues at source rate immediately. */
-  private waitForWallKey(clock: number): boolean {
+  private waitForWallKey(clock: number, trimming: boolean): boolean {
     const head = this.video[0];
     if (!head || this.catchingUp || !this.mutedWall?.()) {
       this.wallKeyDeadline = undefined;
       return false;
     }
     if (this.wallKeyDeadline === undefined) {
-      if (head.pts >= clock - WALL_PACKET_LAG || !this.videoBusy()) return false;
+      const lag = trimming ? TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE : WALL_PACKET_LAG;
+      if (head.pts >= clock - lag) {
+        // Clear the end of a congested GOP only when an IDR is already due for decode.
+        if (!trimming || head.pts >= clock + TimingPolicy.LIVE_FORWARD_DEADBAND || !this.videoBusy()) return false;
+        const next = this.lastKeyframeBefore(clock + DECODE_AHEAD);
+        if (next > 0 && this.video[next].pts >= clock) this.skipTo(next);
+        return false;
+      }
+      if (!this.videoBusy()) return false;
       this.wallKeyDeadline = clock + MAX_KEY_WAIT;
     }
     const index = this.lastKeyframeBefore(clock + DECODE_AHEAD);
@@ -149,8 +184,9 @@ export class LivePacketQueue {
 
   private drain() {
     this.timer = undefined;
-    const clock = this.mediaNow();
-    const waiting = this.waitForWallKey(clock);
+    const now = performance.now();
+    const clock = this.mediaNow(now);
+    const waiting = this.waitForWallKey(clock, now - this.lastTrim < WALL_PACKET_LAG * 1000);
     if (!waiting && this.video.length && this.video[0].pts < clock - 1) {
       const index = this.lastKeyframeBefore(clock);
       if (index > 0) this.skipTo(index);
@@ -168,7 +204,17 @@ export class LivePacketQueue {
     for (const track of [this.video, this.audio]) {
       // Bound each turn even after background throttling or a decoder stall.
       for (let n = 0; n < 12 && track.length && track[0].pts <= clock + DECODE_AHEAD; n++) {
-        if (track === this.video && (waiting || this.videoBusy())) break;
+        if (track === this.video) {
+          if (waiting) break;
+          const busy = this.videoBusy();
+          if ((busy || now - this.lastTrim < WALL_TRIM_MS) && this.mutedWall?.() && disposableAVC(track[0])) {
+            if (busy) this.lastTrim = now;
+            this.bytes -= track.shift()!.data.byteLength;
+            this.onDrop(1);
+            continue;
+          }
+          if (busy) break;
+        }
         const packet = track.shift()!;
         this.bytes -= packet.data.byteLength;
         this.lastSentPTS = Math.max(this.lastSentPTS ?? packet.pts, packet.pts);
@@ -195,5 +241,6 @@ export class LivePacketQueue {
     this.catchingUp = false;
     this.wallKeyDeadline = undefined;
     this.lastSentPTS = undefined;
+    this.lastTrim = -Infinity;
   }
 }

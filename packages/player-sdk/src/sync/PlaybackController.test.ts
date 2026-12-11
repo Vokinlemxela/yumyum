@@ -991,7 +991,9 @@ describe('paced live wall clock', () => {
     const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
     const paint = vi.fn();
     const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
-      new Logger('test', 'silent'), null, () => ({ hasVideoThrough:() => buffered, playbackFloor:() => undefined }));
+      new Logger('test', 'silent'), null, () => ({
+        hasVideoThrough:() => buffered, playbackFloor:() => undefined, canShowTrimmedFrame: () => false,
+      }));
     c.duration = Infinity;
     c.start();
     const frame = (pts: number) => ({ pts, duration: .04, data: { close: vi.fn() } as unknown as VideoFrame });
@@ -1022,7 +1024,9 @@ describe('paced live wall clock', () => {
 it('releases a decoded backlog when a delayed wall resumes at its normal packet cadence', () => {
   const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
   const c = new PlaybackController(null, null, null, null, null, undefined, undefined, false,
-    new Logger('test', 'silent'), null, () => ({ hasVideoThrough:() => true, playbackFloor:() => .8 }));
+    new Logger('test', 'silent'), null, () => ({
+      hasVideoThrough:() => true, playbackFloor:() => .8, canShowTrimmedFrame: () => false,
+    }));
   c.duration = Infinity;
   c.start();
   const frames = Array.from({ length:27 }, (_,i) => ({
@@ -1044,12 +1048,12 @@ it('releases a decoded backlog when a delayed wall resumes at its normal packet 
 });
 
 describe('wall presentation accounting', () => {
-  function setup(wall: boolean) {
+  function setup(wall: boolean, canShowTrimmedFrame = (_pts: number) => false) {
     const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
     const paint = vi.fn();
     const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
       new Logger('test', 'silent'), null, wall ? () => ({
-        hasVideoThrough: () => true, playbackFloor: () => undefined,
+        hasVideoThrough: () => true, playbackFloor: () => undefined, canShowTrimmedFrame,
       }) : undefined);
     const push = (pts: number) => {
       const data = { close: vi.fn() } as unknown as VideoFrame;
@@ -1078,6 +1082,24 @@ describe('wall presentation accounting', () => {
       key(7);
       step(2100);
       expect(c.getCurrentTime()).toBeCloseTo(7);
+    } finally { c.destroy(); }
+  });
+
+  it('uses only the newest frame within the packet deadline during active trimming', () => {
+    const allow = vi.fn((pts: number) => pts <= .12);
+    const { c, step, paint, push } = setup(true, allow);
+    try {
+      const older = push(.08), newest = push(.12);
+      step(450);
+      expect(paint).toHaveBeenLastCalledWith(newest);
+      expect(allow).toHaveBeenCalledOnce();
+      expect(allow).toHaveBeenCalledWith(.12);
+      expect(older.close).toHaveBeenCalledOnce();
+      const stale = push(.16);
+      step(800);
+      expect(stale.close).toHaveBeenCalledOnce();
+      expect(paint).toHaveBeenCalledTimes(2);
+      expect(c.getCurrentTime()).toBeCloseTo(.8);
     } finally { c.destroy(); }
   });
 
