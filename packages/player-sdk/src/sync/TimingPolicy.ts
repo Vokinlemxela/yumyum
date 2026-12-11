@@ -40,6 +40,8 @@ export const TimingPolicy = {
   FRAME_LAG_FLOOR: 0.100,
   /** Multiplier for tick interval to compute FRAME_LAG_THRESHOLD. */
   FRAME_LAG_MULT: 1.25,
+  /** Maximum age of the newest decoded frame on a muted live wall, in seconds. */
+  WALL_NEWEST_FRAME_MAX_AGE: 0.240,
 
   // --- Live Catch-up Threshold Parameters ---
   /** Multiplier of FPS to determine queue catchup threshold. */

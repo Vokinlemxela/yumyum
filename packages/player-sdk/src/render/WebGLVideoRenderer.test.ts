@@ -171,6 +171,33 @@ describe('WebGLVideoRenderer & WebGLContextPool', () => {
     }
   });
 
+  it.each([true, false])('keeps excess live packets compressed under decoder pressure (muted: %s)', muted => {
+    vi.useFakeTimers();
+    const player = new YumYumPlayer({ canvas: mockCanvas, sharedWebGL: new SharedWebGLWall(), muted, deferMutedAudio: true });
+    let pending = 0;
+    const sent: number[] = [];
+    player['decoders'].register('h264', {
+      pendingFrames: () => pending,
+      decode: (_, timestamp) => { sent.push(timestamp); pending++; },
+      flush() {},
+      destroy() {},
+    });
+    try {
+      for (let i = 0; i < 25; i++) {
+        player['livePackets'].push({ type: 'VIDEO', codec: 'h264', pts: i / 25, data: new Uint8Array(1) });
+      }
+      vi.advanceTimersByTime(300);
+      expect(pending).toBe(muted ? 4 : 12);
+      pending -= 2;
+      vi.advanceTimersByTime(50);
+      expect(pending).toBe(muted ? 4 : 12);
+      expect(sent).toEqual(Array.from({ length: muted ? 6 : 14 }, (_, i) => i * 40_000));
+    } finally {
+      player.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps a muted live wall silent until an explicit unmute', async () => {
     const player = new YumYumPlayer({ canvas: mockCanvas, muted: true, deferMutedAudio: true });
     const internal = player as unknown as {

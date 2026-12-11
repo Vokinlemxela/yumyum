@@ -1063,6 +1063,55 @@ describe('wall presentation accounting', () => {
     return { c, step, paint, push };
   }
 
+  it('keeps a full-rate wall moving across staggered decoder delays without rewinding the clock', () => {
+    const counts: number[] = [];
+    for (let tile = 0; tile < 48; tile++) {
+      const { c, step, push } = setup(true);
+      try {
+        // Each decoder still delivers 25 fps, but the last callback is 188 ms late.
+        const delay = tile * 4;
+        for (let i = 1; i <= 50; i++) {
+          push(i / 25);
+          step(i * 40 + delay);
+        }
+        counts.push(c.getDiagnostics().renderedFrames - 1);
+        expect(c.getCurrentTime()).toBeCloseTo(2 + delay / 1000);
+        expect(c.getDiagnostics().queueLength).toBe(0);
+      } finally { c.destroy(); }
+    }
+    expect(Math.min(...counts)).toBe(50);
+  });
+
+  it('uses only the newest bounded fallback and resumes fresh video immediately', () => {
+    const { c, step, push, paint } = setup(true);
+    try {
+      const stale = push(.04), older = push(.12), newest = push(.16);
+      step(320);
+      expect(paint).toHaveBeenLastCalledWith(newest);
+      for (const f of [stale, older, newest]) expect(f.close).toHaveBeenCalledOnce();
+      expect(c.getDiagnostics().frameDrops.late).toBe(2);
+      const expired = push(.2);
+      step(500);
+      expect(paint).toHaveBeenCalledTimes(2);
+      expect(expired.close).toHaveBeenCalledOnce();
+      const fresh = push(.52);
+      step(520);
+      expect(paint).toHaveBeenLastCalledWith(fresh);
+      expect(c.getCurrentTime()).toBeCloseTo(.52);
+    } finally { c.destroy(); }
+  });
+
+  it('keeps the normal deadline outside the muted wall', () => {
+    const { c, step, push, paint } = setup(false);
+    try {
+      const late = push(.04);
+      step(160);
+      expect(paint).toHaveBeenCalledTimes(1);
+      expect(late.close).toHaveBeenCalledOnce();
+      expect(c.getDiagnostics().frameDrops.late).toBe(1);
+    } finally { c.destroy(); }
+  });
+
   it('keeps adjacent frames across a late refresh without accumulating latency', () => {
     const {c, step, paint, push} = setup(true);
     try {

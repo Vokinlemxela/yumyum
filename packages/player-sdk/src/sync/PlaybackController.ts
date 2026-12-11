@@ -579,7 +579,14 @@ export class PlaybackController {
       // to render it (fall through to the "best frame" branch below) over
       // silently discarding it, unless doing so is simply not possible (queue
       // logic below still applies normally otherwise).
-      if (delta < -FRAME_LAG_THRESHOLD && !first.isKeyframe) {
+      // A busy decoder can deliver every frame just past the normal deadline.
+      // Use only its newest frame for this refresh, without moving the live clock.
+      const late = delta < -FRAME_LAG_THRESHOLD;
+      const wallFallback = late && this.frameQueue.length === 1 &&
+        delta >= -TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE && first.pts > this.lastRenderedPTS &&
+        this.duration === Infinity && this.renderFps === undefined && this.playbackRate === 1 &&
+        this.pacedWall?.()?.hasVideoThrough(currentClock);
+      if (late && !first.isKeyframe && !wallFallback) {
         // Frame is too late! Drop it without rendering
         const dropped = this.frameQueue.shift()!;
         if (dropped.data && 'close' in dropped.data) {

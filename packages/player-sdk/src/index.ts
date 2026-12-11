@@ -250,7 +250,13 @@ export class YumYumPlayer {
   private isBackpressurePaused = false;
   private livePackets = new LivePacketQueue(
     packet => this.decodePacket(packet),
-    () => this.isBackpressurePaused || (this.decoders.get(this.activeCodec)?.pendingFrames?.() ?? 0) >= 12,
+    () => {
+      if (this.isBackpressurePaused) return true;
+      // At 25 fps a 12-chunk backlog spans 480 ms, twice the live decode lead.
+      // Keep bursts in the compressed queue so one tile cannot flood the shared decoder.
+      const limit = this.config.sharedWebGL && this.audioDeferred ? 4 : 12;
+      return (this.decoders.get(this.activeCodec)?.pendingFrames?.() ?? 0) >= limit;
+    },
     count => this.playbackController.reportSkippedLiveFrames(count),
     pts => {
       this.audioRenderer.flush();
