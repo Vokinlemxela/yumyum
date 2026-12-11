@@ -1,3 +1,5 @@
+import { TimingPolicy } from './TimingPolicy.js';
+
 /** Demux output stays compressed until its decode deadline. Each track keeps
  * decode order, which can differ from presentation order with B-frames. */
 export interface MediaPacket {
@@ -10,8 +12,10 @@ export interface MediaPacket {
   description?: Uint8Array;
 }
 
-const DECODE_AHEAD = 0.24;
+const DECODE_AHEAD = TimingPolicy.LIVE_DECODE_AHEAD;
 const FETCH_AHEAD = 1.5;
+const WALL_PACKET_LAG = 0.5;
+const MAX_KEY_WAIT = 2;
 const MAX_BYTES = 32 * 1024 * 1024;
 const MAX_PACKETS = 4096;
 
@@ -24,6 +28,7 @@ export class LivePacketQueue {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private waitForKeyframe = false;
   private catchingUp = false;
+  private wallKeyDeadline?: number;
   private lastArrival = 0;
   public lastSentPTS: number | undefined;
 
@@ -73,6 +78,7 @@ export class LivePacketQueue {
         this.mutedWall?.() && delta > 0 && delta <= .25 && packet.pts < this.mediaNow()
         ? { anchor: this.anchor, until: now + 1 } : undefined;
       this.anchor = packet.pts - now;
+      this.wallKeyDeadline = undefined;
     }
     if (this.priorClock) {
       if (now > this.priorClock.until || packet.type !== 'VIDEO' || !this.mutedWall?.()) {
@@ -90,6 +96,7 @@ export class LivePacketQueue {
       if (index > 0) {
         this.skipTo(index);
         this.anchor = this.video[0].pts - now;
+        this.wallKeyDeadline = undefined;
       }
       if (this.bytes > MAX_BYTES || this.video.length + this.audio.length > MAX_PACKETS) {
         this.onDrop(this.video.length);
@@ -115,10 +122,36 @@ export class LivePacketQueue {
     while (this.audio.length && this.audio[0].pts < pts) this.bytes -= this.audio.shift()!.data.byteLength;
   }
 
+  /** Stop feeding stale deltas while the decoder drains. Resume in decode
+   * order at a recent IDR, including the following packets needed for B-frame
+   * reordering. A healthy decoder then continues at source rate immediately. */
+  private waitForWallKey(clock: number): boolean {
+    const head = this.video[0];
+    if (!head || this.catchingUp || !this.mutedWall?.()) {
+      this.wallKeyDeadline = undefined;
+      return false;
+    }
+    if (this.wallKeyDeadline === undefined) {
+      if (head.pts >= clock - WALL_PACKET_LAG || !this.videoBusy()) return false;
+      this.wallKeyDeadline = clock + MAX_KEY_WAIT;
+    }
+    const index = this.lastKeyframeBefore(clock + DECODE_AHEAD);
+    if (index >= 0 && this.video[index].pts >= clock - WALL_PACKET_LAG) {
+      if (this.videoBusy()) return true;
+      if (index > 0) this.skipTo(index);
+    } else if (clock < this.wallKeyDeadline || this.videoBusy()) {
+      return true;
+    }
+    // No nearby IDR in a long GOP: retain the ordinary preroll path.
+    this.wallKeyDeadline = undefined;
+    return false;
+  }
+
   private drain() {
     this.timer = undefined;
     const clock = this.mediaNow();
-    if (this.video.length && this.video[0].pts < clock - 1) {
+    const waiting = this.waitForWallKey(clock);
+    if (!waiting && this.video.length && this.video[0].pts < clock - 1) {
       const index = this.lastKeyframeBefore(clock);
       if (index > 0) this.skipTo(index);
       if (!this.catchingUp && !this.videoBusy()) {
@@ -128,14 +161,14 @@ export class LivePacketQueue {
         this.onCatchUp(clock);
         while (this.audio.length && this.audio[0].pts < clock) this.bytes -= this.audio.shift()!.data.byteLength;
       }
-    } else {
+    } else if (!waiting) {
       this.catchingUp = false;
     }
 
     for (const track of [this.video, this.audio]) {
       // Bound each turn even after background throttling or a decoder stall.
       for (let n = 0; n < 12 && track.length && track[0].pts <= clock + DECODE_AHEAD; n++) {
-        if (track === this.video && this.videoBusy()) break;
+        if (track === this.video && (waiting || this.videoBusy())) break;
         const packet = track.shift()!;
         this.bytes -= packet.data.byteLength;
         this.lastSentPTS = Math.max(this.lastSentPTS ?? packet.pts, packet.pts);
@@ -160,6 +193,7 @@ export class LivePacketQueue {
     this.priorClock = undefined;
     this.waitForKeyframe = false;
     this.catchingUp = false;
+    this.wallKeyDeadline = undefined;
     this.lastSentPTS = undefined;
   }
 }

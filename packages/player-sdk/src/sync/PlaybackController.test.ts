@@ -1063,6 +1063,24 @@ describe('wall presentation accounting', () => {
     return { c, step, paint, push };
   }
 
+  it('preserves the decode lead at a recovery IDR but still follows a discontinuity', () => {
+    const { c, step, paint } = setup(true);
+    const key = (pts: number) => c.enqueueFrame({
+      pts, duration: .04, isKeyframe: true, data: { close: vi.fn() } as unknown as VideoFrame,
+    });
+    try {
+      key(2);
+      step(1800);
+      expect(c.getCurrentTime()).toBeCloseTo(1.8);
+      expect(paint).toHaveBeenCalledTimes(1);
+      step(2000);
+      expect(paint).toHaveBeenCalledTimes(2);
+      key(7);
+      step(2100);
+      expect(c.getCurrentTime()).toBeCloseTo(7);
+    } finally { c.destroy(); }
+  });
+
   it('keeps a full-rate wall moving across staggered decoder delays without rewinding the clock', () => {
     const counts: number[] = [];
     for (let tile = 0; tile < 48; tile++) {

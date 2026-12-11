@@ -84,6 +84,68 @@ describe('live HLS packet pacing', () => {
     expect(queue.bufferedBytes).toBe(16);
     queue.reset();
   });
+
+  it('keeps each new IDR decodable under pressure and resumes 25 fps without seeking', () => {
+    const sent: MediaPacket[] = [];
+    const dropped = vi.fn(), seek = vi.fn();
+    let pending = 0;
+    const q = new LivePacketQueue(p => {
+      sent.push(p);
+      pending++;
+    }, () => pending >= 4, dropped, seek, () => true);
+    const timer = setInterval(() => { if (pending) pending--; }, 200);
+    try {
+      for (let i = 0; i < 300; i++) q.push({ ...sample(i), isKeyframe: i % 50 === 0 });
+      vi.advanceTimersByTime(7200);
+      expect(seek).not.toHaveBeenCalled();
+      expect(sent.filter(p => p.isKeyframe).map(p => p.pts)).toEqual([0, 2, 4, 6]);
+      for (let i = 1; i < sent.length; i++) {
+        if (sent[i].pts - sent[i - 1].pts > .05) expect(sent[i].isKeyframe).toBe(true);
+      }
+      clearInterval(timer);
+      pending = 0;
+      const fast = setInterval(() => { pending = 0; }, 10);
+      vi.advanceTimersByTime(5000);
+      clearInterval(fast);
+      expect(sent.filter(p => p.pts >= 8)).toHaveLength(100);
+      expect(sent.length + dropped.mock.calls.reduce((s, [n]) => s + n, 0)).toBe(300);
+      expect(q.bufferedBytes).toBe(0);
+    } finally { clearInterval(timer); q.reset(); }
+  });
+
+  it('resumes ordinary preroll for a long GOP without repeatedly pausing the same GOP', () => {
+    const seek = vi.fn();
+    let pending = 4;
+    const q = new LivePacketQueue(() => pending++, () => pending >= 4, vi.fn(), seek, () => true);
+    try {
+      for (let i = 0; i < 150; i++) q.push({ ...sample(i), isKeyframe: i === 0 });
+      vi.advanceTimersByTime(900);
+      pending = 0;
+      vi.advanceTimersByTime(1800);
+      expect(seek).toHaveBeenCalledOnce();
+      expect(pending).toBe(4);
+      pending = 0;
+      vi.advanceTimersByTime(100);
+      expect(pending).toBe(4);
+      expect(seek).toHaveBeenCalledOnce();
+    } finally { q.reset(); }
+  });
+
+  it.each(['audio', 'reset'])('cancels waiting for an IDR on %s', action => {
+    let busy = true, muted = true;
+    const send = vi.fn();
+    const q = new LivePacketQueue(send, () => busy, vi.fn(), vi.fn(), () => muted);
+    try {
+      for (let i = 0; i < 50; i++) q.push(sample(i));
+      vi.advanceTimersByTime(700);
+      busy = false;
+      if (action === 'audio') muted = false;
+      else { q.reset(); q.push(sample(10)); }
+      vi.advanceTimersByTime(50);
+      expect(send).toHaveBeenCalled();
+      expect(send.mock.calls[0][0].pts).toBe(action === 'audio' ? 0 : .4);
+    } finally { q.reset(); }
+  });
 });
 
 describe('live packet horizon', () => {

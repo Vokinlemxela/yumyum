@@ -471,7 +471,10 @@ export class PlaybackController {
         const lastFrame = this.frameQueue[this.frameQueue.length - 1];
         const lastFrameDiff = lastFrame.pts - currentClock;
 
-        const exceedsForward = clockDiff > TimingPolicy.LIVE_FORWARD_DEADBAND;
+        // After skipping a GOP, the first IDR can be ready a decode window
+        // early. Jumping to its PTS would consume the entire playback buffer.
+        const lead = firstFrame.isKeyframe && this.pacedWall?.() ? TimingPolicy.LIVE_DECODE_AHEAD : 0;
+        const exceedsForward = clockDiff > TimingPolicy.LIVE_FORWARD_DEADBAND + lead;
         const exceedsBackward = lastFrameDiff < -(FRAME_LAG_THRESHOLD + TimingPolicy.LIVE_BACKWARD_PADDING);
 
         // If a previous underrun moved the display clock back, release the

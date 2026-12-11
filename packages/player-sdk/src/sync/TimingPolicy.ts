@@ -22,6 +22,8 @@ export const TimingPolicy = {
   CORRECTION_COOLDOWN: 2.0,
   /** Forward drift dead-band (seconds) for live stream: correct clock forward if oldest frame is in the future. */
   LIVE_FORWARD_DEADBAND: 0.080,
+  /** Compressed live packets can be submitted this far ahead of playback. */
+  LIVE_DECODE_AHEAD: 0.24,
   /** Backward drift dead-band padding (seconds) for live stream. */
   LIVE_BACKWARD_PADDING: 0.050,
   /** VOD drift-ahead correction trigger (seconds). */
