@@ -260,7 +260,7 @@ export class YumYumPlayer {
     count => this.playbackController.reportSkippedLiveFrames(count),
     pts => {
       this.audioRenderer.flush();
-      this.playbackController.seek(pts);
+      this.playbackController.catchUpLive(pts);
     },
     () => !!this.config.sharedWebGL && this.audioDeferred,
   );
@@ -482,12 +482,15 @@ export class YumYumPlayer {
     // 5. Shared dependencies handed to every stream loader
     this.loaderDeps = {
       liveRequestTimeoutMs: config.liveRequestTimeoutMs,
+      livePlaylistDelayMs: () => this.livePackets.playlistDelayMs,
+      onLiveBacklog: seconds => this.livePackets.noteLiveBacklog(seconds),
       getMaxQualityKind: () => this.qualityController.getMaxQualityKind(),
       onData: (buffer, streaming) => {
         // Direct raw media buffers to the background demuxer worker.
         // Discrete HLS segments use DEMUX; continuous live chunks use STREAM_DEMUX.
         if (this.worker) {
-          this.worker.postMessage({ type: streaming ? 'STREAM_DEMUX' : 'DEMUX', data: buffer }, [buffer]);
+          const batchLive = !streaming && !!this.config.sharedWebGL && this.getDuration() === Infinity;
+          this.worker.postMessage({ type: streaming ? 'STREAM_DEMUX' : 'DEMUX', data: buffer, batchLive }, [buffer]);
         }
       },
       onLiveRenditionChange: () => {
@@ -696,6 +699,15 @@ export class YumYumPlayer {
       packet.type === 'AUDIO' || !!packet.isKeyframe, packet.parsedCodec, packet.description);
   }
 
+  private acceptMediaPacket(packet: MediaPacket) {
+    if (packet.type === 'AUDIO' && this.audioDeferred) return;
+    if (this.activeLoader?.kind === 'pull' && this.getDuration() === Infinity) {
+      this.livePackets.push(packet);
+    } else {
+      this.decodePacket(packet);
+    }
+  }
+
   private initDemuxWorker(): void {
     if (this.worker) {
       this.logger.info(`Reusing active Demuxer Worker instance. Resetting internal state. Active Codec: ${this.activeCodec}`);
@@ -743,13 +755,15 @@ export class YumYumPlayer {
             this.playbackController.seek(pts);
             return;
           }
-          if (type === 'AUDIO' && this.audioDeferred) return;
-          if (type === 'VIDEO' || type === 'AUDIO') {
-            if (this.activeLoader?.kind === 'pull' && this.getDuration() === Infinity) {
-              this.livePackets.push(e.data);
-            } else {
-              this.decodePacket(e.data);
+          if (type === 'MEDIA_BATCH') {
+            for (const packet of e.data.packets as MediaPacket[]) {
+              if (this.lifecycleState !== 'PLAYING') break;
+              this.acceptMediaPacket(packet);
             }
+            return;
+          }
+          if (type === 'VIDEO' || type === 'AUDIO') {
+            this.acceptMediaPacket(e.data);
           }
         } catch (err) {
           this.logger.error('Decode pipeline error:', err);

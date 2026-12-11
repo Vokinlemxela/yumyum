@@ -78,9 +78,9 @@ function startWorker() {
 
   return {
     messages,
-    send(type: 'DEMUX' | 'STREAM_DEMUX', bytes: Buffer) {
+    send(type: 'DEMUX' | 'STREAM_DEMUX', bytes: Buffer, batchLive = false) {
       const buffer = Uint8Array.from(bytes).buffer;
-      receive({ data: structuredClone({ type, data: buffer }, { transfer: [buffer] }) });
+      receive({ data: structuredClone({ type, data: buffer, batchLive }, { transfer: [buffer] }) });
     },
     changeLiveRendition() {
       receive({ data: { type: 'LIVE_RENDITION_CHANGE' } });
@@ -97,6 +97,23 @@ function expectVideo(message: WorkerOutput, sample: Buffer, pts: number, isKeyfr
 }
 
 describe('fMP4 demux worker', () => {
+  it('transfers a small live segment once with ordered samples and a reusable codec description', () => {
+    const worker = startWorker();
+    const first = fragment(1, 1000, keyframe, deltaFrame);
+    const second = fragment(2, 1500, keyframe, deltaFrame);
+    worker.send('DEMUX', Buffer.concat([init, first.moof, first.mdat, second.moof, second.mdat]), true);
+    expect(worker.messages.map(m => m.type)).toEqual(['MEDIA_BATCH']);
+    const { packets } = worker.messages[0] as unknown as { packets: WorkerOutput[] };
+    expect(packets).toHaveLength(4);
+    packets.forEach((packet, i) => {
+      expectVideo(packet, i % 2 === 0 ? keyframe : deltaFrame, i * .25, i % 2 === 0);
+      expect(packet.data!.buffer).toBe(packets[0].data!.buffer);
+    });
+    const next = fragment(3, 2000, keyframe);
+    worker.send('DEMUX', Buffer.concat([next.moof, next.mdat]));
+    expectVideo(worker.messages[1], keyframe, 1, true);
+  });
+
   it('keeps live frames moving across main → sub → main with independent camera clocks', () => {
     const worker = startWorker();
     const first = fragment(1, 123_000, keyframe, deltaFrame);

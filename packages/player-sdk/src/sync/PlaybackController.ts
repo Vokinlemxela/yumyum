@@ -56,6 +56,7 @@ export class PlaybackController {
    * playback would jump back to the start (the classic "seek resets to 0" bug).
    */
   private seekTarget: number | null = null;
+  private recoveringWall = false;
 
   // Timings
   public duration = Infinity; // Total media duration to auto-pause at the end
@@ -114,7 +115,7 @@ export class PlaybackController {
     lowPower: boolean | undefined,
     private logger: Logger,
     private onSignals?: ((signals: StreamSignals) => void) | null,
-    private readonly pacedWall?: () => Pick<LivePacketQueue, 'hasVideoThrough' | 'playbackFloor' | 'canShowTrimmedFrame'> | undefined,
+    private readonly pacedWall?: () => Pick<LivePacketQueue, 'hasVideoThrough' | 'playbackFloor' | 'canShowTrimmedFrame' | 'isEarlyStart' | 'wallClock'> | undefined,
   ) {
     this.targetFps = this.configuredTargetFps ?? (lowPower ? 8 : undefined);
     this.renderFps = this.configuredRenderFps ?? this.targetFps;
@@ -259,6 +260,16 @@ export class PlaybackController {
     this.masterClock.setAnchor(this.mediaStartClock, performance.now() / 1000);
   }
 
+  /** A muted wall can show progress while the decoder rebuilds references.
+   * A rendition boundary or an explicit seek must still reject old frames. */
+  public catchUpLive(pts: number) {
+    if (this.duration !== Infinity || this.playbackRate !== 1 || this.pacedWall?.()?.wallClock === undefined) {
+      this.seek(pts);
+      return;
+    }
+    if (this.seekTarget === null) this.recoveringWall = true;
+  }
+
   public seek(pts: number) {
     // flush() resets masterClock, so the system clock (anchored at the seek
     // target below) drives playback until the flushed audio pipeline re-anchors
@@ -275,6 +286,7 @@ export class PlaybackController {
   }
 
   public flush() {
+    this.recoveringWall = false;
     this.frameDrops.flushed += this.frameQueue.length;
     this.droppedFramesCount += this.frameQueue.length;
     // Clear and close video frames to avoid memory leaks!
@@ -417,6 +429,18 @@ export class PlaybackController {
     }
 
     // Real-time synchronization & catch-up
+    if (this.recoveringWall) {
+      const clock = this.duration === Infinity && this.playbackRate === 1 ? this.pacedWall?.()?.wallClock : undefined;
+      if (clock === undefined) {
+        this.recoveringWall = false;
+      } else {
+        // Follow the packet clock without making it a hard seek boundary.
+        // Do not rewind to the oldest decoded frame or clear pending output.
+        this.mediaStartClock = currentClock = clock;
+        this.playStartTime = performance.now() / 1000;
+        this.masterClock.setAnchor(clock, this.playStartTime);
+      }
+    }
     if (this.lastRenderedPTS !== -1 && this.frameQueue.length > 0) {
       // 1. Queue size catch-up (Live streams only)
       // Dynamic limits based on FPS to avoid conflicts with HLS segment buffers.
@@ -491,7 +515,7 @@ export class PlaybackController {
         // During a display stall, the packet clock can keep advancing while
         // decoding is delayed. Rewinding to the oldest decoded frame here
         // permanently adds the entire stall to the wall's latency.
-        if (exceedsForward || (exceedsBackward && !this.pacedWall?.()?.hasVideoThrough(currentClock))) {
+        if (!this.recoveringWall && (exceedsForward || (exceedsBackward && !this.pacedWall?.()?.hasVideoThrough(currentClock)))) {
           const cooldownElapsed = nowWall - this.lastCorrectionTime;
           // Bypass cooldown for large discontinuities (exceeding CLOCK_RESYNC_THRESHOLD = 150ms)
           const isDiscontinuity = Math.abs(clockDiff) > TimingPolicy.CLOCK_RESYNC_THRESHOLD;
@@ -552,7 +576,14 @@ export class PlaybackController {
     }
 
     // Lazy timing alignment on the very first frame processed
-    if (this.lastRenderedPTS === -1 && this.frameQueue.length > 0) {
+    if (!this.recoveringWall && this.lastRenderedPTS === -1 && this.frameQueue.length > 0) {
+      // A retry may skip the first GOP. Preserve the packet clock's decode
+      // margin instead of starting the entire tile up to one window early.
+      if (this.duration === Infinity && this.playbackRate === 1 &&
+          this.pacedWall?.()?.isEarlyStart(this.frameQueue[0].pts)) {
+        this.scheduleTick();
+        return;
+      }
       const nowWall = performance.now() / 1000;
       this.mediaStartClock = this.frameQueue[0].pts;
       this.playStartTime = nowWall;
@@ -588,7 +619,9 @@ export class PlaybackController {
       const wall = late && this.frameQueue.length === 1 && first.pts > this.lastRenderedPTS &&
         this.duration === Infinity && this.renderFps === undefined && this.playbackRate === 1
         ? this.pacedWall?.() : undefined;
-      const wallFallback = wall && (delta >= -TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE ||
+      const recoveryFrame = this.recoveringWall && first.pts > this.lastRenderedPTS &&
+        (this.frameQueue.length === 1 || this.frameQueue[1].pts > currentClock + .008);
+      const wallFallback = recoveryFrame || wall && (delta >= -TimingPolicy.WALL_NEWEST_FRAME_MAX_AGE ||
         wall.canShowTrimmedFrame(first.pts)) && wall.hasVideoThrough(currentClock);
       if (late && !first.isKeyframe && !wallFallback) {
         // Frame is too late! Drop it without rendering
@@ -637,6 +670,7 @@ export class PlaybackController {
       if (bestFrame.pts > this.lastRenderedPTS) {
         try {
           this.onRenderFrame?.(bestFrame.data);
+          if (currentClock - bestFrame.pts <= FRAME_LAG_THRESHOLD) this.recoveringWall = false;
           this.renderedFrameTimes.push(performance.now());
           this.renderedFramesCount++;
         } catch (err) {

@@ -1390,6 +1390,89 @@ describe('initial HLS ceiling', () => {
 });
 
 describe('live wall deadlines', () => {
+  it.each(['ahead', 'single', 'empty', 'discontinuity', 'ended'])('reports only a continuous live backlog on refresh (%s)', async mode => {
+    vi.useFakeTimers();
+    const url = 'https://example.com/live/index.m3u8';
+    const backlog = vi.fn();
+    const loader = new StreamLoader({ onData: vi.fn(), onError: null, onMockPacket: null,
+      logger: new Logger('test', 'silent'), onLiveBacklog: backlog });
+    const initial = '#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n';
+    let next = initial;
+    if (mode !== 'empty') next += '#EXTINF:1,\nc.ts\n';
+    if (mode === 'discontinuity') next += '#EXT-X-DISCONTINUITY\n';
+    if (mode !== 'empty' && mode !== 'single') next += '#EXTINF:1,\nd.ts\n';
+    if (mode === 'ended') next += '#EXT-X-ENDLIST\n';
+    let manifests = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input =>
+      new Response(input === url ? (++manifests === 1 ? initial : next) : makeTsSegment()));
+    try {
+      await loader.load(url);
+      expect(backlog).not.toHaveBeenCalled();
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(manifests).toBeGreaterThan(1);
+      expect(backlog).toHaveBeenCalledTimes(mode === 'ahead' ? 1 : 0);
+      if (mode === 'ahead') expect(backlog).toHaveBeenCalledWith(2);
+    } finally { loader.destroy(); vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+
+  it('only defers a manifest refresh when the current playlist is exhausted and the tile has runway', async () => {
+    vi.useFakeTimers();
+    const url = 'https://example.com/live/index.m3u8';
+    let manifests = 0, budget = 600;
+    const onData = vi.fn();
+    const loader = new StreamLoader({ onData, onError:null, onMockPacket:null, logger:new Logger('test','silent'),
+      livePlaylistDelayMs: () => budget });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async input => {
+      if (input !== url) return new Response(makeTsSegment());
+      manifests++;
+      return new Response('#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts');
+    });
+    try {
+      await loader.load(url);
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(onData).toHaveBeenCalledTimes(2);
+      expect(manifests).toBe(1);
+      budget = 0;
+      await vi.advanceTimersByTimeAsync(520);
+      expect(manifests).toBe(2);
+    } finally {
+      loader.destroy();
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(['expired', 'timeout'])('refreshes the window before retrying a %s live segment', async cause => {
+    vi.useFakeTimers();
+    const base = 'https://example.com/';
+    const manifest = (n: number) => '#EXTM3U\n#EXT-X-TARGETDURATION:1\n' +
+      [n, n+1, n+2].map(i => '#EXTINF:1,\n' + i + '.ts').join('\n');
+    const visits: string[] = [];
+    const received = vi.fn();
+    const loader = new StreamLoader({ onData:received, onError:null, onMockPacket:null,
+      logger:new Logger('test','silent'), liveRequestTimeoutMs:500 });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
+      const name = String(url).slice(base.length);
+      visits.push(name);
+      if (name === 'live.m3u8') return new Response(manifest(visits.length === 1 ? 0 : 8));
+      if (name === '1.ts') {
+        if (cause === 'expired') return new Response(null, {status:410});
+        return new Promise<Response>((_, reject) => options!.signal!.addEventListener('abort',
+          () => reject(new DOMException('Cancelled', 'AbortError'))));
+      }
+      return new Response(makeTsSegment());
+    });
+    try {
+      await loader.load(base+'live.m3u8');
+      loader.start(() => false);
+      await vi.advanceTimersByTimeAsync(650);
+      expect(visits.slice(0,4)).toEqual(['live.m3u8','1.ts','live.m3u8','9.ts']);
+      expect(received).toHaveBeenCalled();
+    } finally { loader.destroy(); vi.useRealTimers(); vi.restoreAllMocks(); }
+  });
+
   it.each(['playlist', 'segment', 'body', 'stop', 'vod'])('handles a pending %s without cancelling the loader', async stage => {
     vi.useFakeTimers();
     const onData = vi.fn();

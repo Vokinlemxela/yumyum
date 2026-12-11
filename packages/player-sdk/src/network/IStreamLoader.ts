@@ -42,6 +42,10 @@ export interface WallClockRange {
 export interface LoaderDeps {
   /** Optional budget for one steady-state live HLS request, including its body. */
   liveRequestTimeoutMs?: number;
+  /** Safe delay before polling for an as-yet unadvertised live segment. */
+  livePlaylistDelayMs?(): number;
+  /** Multiple new consecutive segments were found on a live refresh. */
+  onLiveBacklog?(seconds: number): void;
   /** Current consumer/renderer ceiling, available before the initial media request. */
   getMaxQualityKind?(): 'main' | 'sub' | null;
   /**

@@ -286,6 +286,282 @@ describe('delayed contiguous segments on a muted wall', () => {
   beforeEach(() => vi.useFakeTimers({now:0}));
   afterEach(() => vi.useRealTimers());
 
+  it('backs off playlist polls only while a muted tile has enough compressed video', () => {
+    let muted = true;
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => muted);
+    try {
+      for (let i = 0; i < 36; i++) q.push(sample(i));
+      expect(q.playlistDelayMs).toBeGreaterThan(590);
+      expect(q.playlistDelayMs).toBeLessThanOrEqual(600);
+      muted = false;
+      expect(q.playlistDelayMs).toBe(0);
+      muted = true;
+      vi.advanceTimersByTime(600);
+      expect(q.playlistDelayMs).toBe(0);
+      vi.advanceTimersByTime(2100);
+      for (let i = 36; i < 75; i++) q.push(sample(i));
+      expect(q.playlistDelayMs).toBe(0);
+    } finally { q.reset(); }
+  });
+
+  it.each([350, 520])('recovers when the missing HLS segments arrive %i ms apart', spacing => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    try {
+      for (let i = 0; i < 25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(3055);
+      // The loader cannot request the next segment while hasLookahead is set.
+      for (let segment = 1; segment <= 4; segment++) {
+        if (segment > 1) vi.advanceTimersByTime(spacing);
+        expect(q.hasLookahead).toBe(false);
+        for (let i = 0; i < 25; i++) q.push(sample(segment * 25 + i));
+        if (segment < 4) expect(q.playbackFloor(10)).toBeCloseTo(1 + (segment - 1) * spacing / 1000);
+      }
+      vi.advanceTimersByTime(200);
+      expect(q.playbackFloor(10)).toBeCloseTo(performance.now() / 1000);
+      expect(q.lastSentPTS).toBeGreaterThanOrEqual(performance.now() / 1000);
+    } finally { q.reset(); }
+  });
+
+  it('keeps a real pause on the new timeline once recovery expires', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    try {
+      for (let i = 0; i < 25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(3055);
+      for (let segment = 1; segment <= 5; segment++) {
+        for (let i = 0; i < 25; i++) q.push(sample(segment * 25 + i));
+        vi.advanceTimersByTime(1000);
+        expect(q.playbackFloor(20)).toBeCloseTo(segment + 1);
+      }
+      for (let i = 150; i < 225; i++) q.push(sample(i));
+      expect(q.hasLookahead).toBe(true);
+      expect(q.playbackFloor(20)).toBeCloseTo(6);
+    } finally { q.reset(); }
+  });
+
+  it.each([1150, 1850])('does not lock in a %i ms delay while the playlist stays ahead', lag => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(lag + 1000);
+      for (let id = 1; id <= 8; id++) {
+        if (id > 1) vi.advanceTimersByTime(1000);
+        segment(id);
+        if (id === 1 || id === 5) q.noteLiveBacklog(4);
+        // Another published segment alone is not a decodable frame.
+        expect(q.wallClock).toBeCloseTo(id);
+      }
+      for (let id = 9; id <= 11; id++) {
+        vi.advanceTimersByTime(350);
+        expect(q.hasLookahead).toBe(false);
+        segment(id);
+      }
+      vi.advanceTimersByTime(250);
+      expect(q.wallClock).toBeCloseTo(performance.now() / 1000);
+      expect(q.lastSentPTS).toBeGreaterThanOrEqual(q.wallClock!);
+    } finally { q.reset(); }
+  });
+
+  it('keeps the original timeline through several consecutive late deliveries', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(2350);
+      segment(1);
+      vi.advanceTimersByTime(2100);
+      segment(2);
+      for (let i = 3; i <= 6; i++) {
+        vi.advanceTimersByTime(350);
+        segment(i);
+      }
+      vi.advanceTimersByTime(350);
+      expect(q.playbackFloor(10)).toBeCloseTo(6.2);
+    } finally { q.reset(); }
+  });
+
+  it('recovers two stalls larger in total than the compressed queue limit', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      expect(q.hasLookahead).toBe(false);
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(2700);
+      segment(1);
+      q.noteLiveBacklog(3);
+      vi.advanceTimersByTime(2650);
+      segment(2);
+      q.noteLiveBacklog(3);
+      expect(q.wallClock).toBeCloseTo(2);
+      for (let id = 3; id <= 7; id++) {
+        vi.advanceTimersByTime(350);
+        segment(id);
+      }
+      vi.advanceTimersByTime(250);
+      expect(q.wallClock).toBeCloseTo(performance.now() / 1000);
+      expect(q.lastSentPTS).toBeGreaterThanOrEqual(q.wallClock!);
+    } finally { q.reset(); }
+  });
+
+  it('retains the clock across skipped live segments when the replacement IDR is still late', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(6850);
+      segment(5);
+      expect(q.wallClock).toBeCloseTo(5);
+      for (let id = 6; id <= 8; id++) {
+        vi.advanceTimersByTime(350);
+        segment(id);
+      }
+      expect(q.wallClock).toBeCloseTo(7.9);
+    } finally { q.reset(); }
+  });
+
+  it('preserves the original pace when a replacement GOP leads the delayed clock', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(3300);
+      segment(1);
+      vi.advanceTimersByTime(3200);
+      segment(6);
+      expect(q.wallClock).toBeCloseTo(6.5);
+      vi.advanceTimersByTime(500);
+      segment(7);
+      vi.advanceTimersByTime(400);
+      expect(q.wallClock).toBeCloseTo(7.4);
+    } finally { q.reset(); }
+  });
+
+  it('resumes a dormant clock only when a fresh manifest proves there is a backlog', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(2850);
+      for (let id = 1; id <= 7; id++) {
+        if (id > 1) vi.advanceTimersByTime(1000);
+        segment(id);
+        expect(q.wallClock).toBeCloseTo(id);
+      }
+      q.noteLiveBacklog(3);
+      for (let id = 8; id <= 10; id++) {
+        vi.advanceTimersByTime(350);
+        expect(q.hasLookahead).toBe(false);
+        segment(id);
+      }
+      expect(q.wallClock).toBeCloseTo(performance.now() / 1000);
+    } finally { q.reset(); }
+  });
+
+  it('does not wait on a stale clock with only a later playable GOP available', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(8100);
+      segment(1);
+      for (let id = 2; id <= 6; id++) {
+        vi.advanceTimersByTime(1000);
+        segment(id);
+      }
+      vi.advanceTimersByTime(500);
+      segment(13);
+      // Play the tail of segment 6 first, even though the next IDR is ready.
+      vi.advanceTimersByTime(260);
+      expect(q.lastSentPTS).toBeLessThan(7);
+      vi.advanceTimersByTime(800);
+      expect(q.lastSentPTS).toBeGreaterThan(13);
+      expect(q.wallClock).toBeLessThanOrEqual(performance.now() / 1000);
+    } finally { q.reset(); }
+  });
+
+  it.each(['timestamp restart', 'reset', 'unmute'])('does not reuse a dormant reference after %s', boundary => {
+    let muted = true;
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => muted);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(2900);
+      segment(1);
+      for (let id = 2; id <= 6; id++) {
+        vi.advanceTimersByTime(1000);
+        segment(id);
+      }
+      if (boundary === 'reset') q.reset();
+      if (boundary === 'unmute') {
+        muted = false;
+        vi.advanceTimersByTime(1000);
+        segment(7);
+        muted = true;
+      }
+      vi.advanceTimersByTime(2200);
+      // A real timestamp restart is unrelated to the previous source time.
+      segment(0);
+      q.noteLiveBacklog(3);
+      for (let i = 1; i <= 2; i++) {
+        vi.advanceTimersByTime(200);
+        segment(i);
+      }
+      expect(q.wallClock).toBeCloseTo(.4);
+    } finally { q.reset(); }
+  });
+
+  it('keeps catching up when each new GOP closes only part of the gap', () => {
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const segment = (id: number) => {
+      for (let i = 0; i < 25; i++) q.push(sample(id * 25 + i));
+    };
+    try {
+      segment(0);
+      vi.advanceTimersByTime(3055);
+      segment(1);
+      for (let i = 2; i <= 8; i++) {
+        vi.advanceTimersByTime(i <= 5 ? 850 : 520);
+        expect(q.hasLookahead).toBe(false);
+        segment(i);
+      }
+      vi.advanceTimersByTime(250);
+      expect(q.playbackFloor(20)).toBeCloseTo(performance.now() / 1000);
+    } finally { q.reset(); }
+  });
+
+  it('bounds recovery reads and restores the usual limit immediately on unmute', () => {
+    let muted = true;
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => muted);
+    try {
+      for (let i = 0; i < 25; i++) q.push(sample(i));
+      vi.advanceTimersByTime(7000);
+      for (let i = 25; i < 75; i++) q.push(sample(i));
+      expect(q.hasLookahead).toBe(false);
+      muted = false;
+      expect(q.hasLookahead).toBe(true);
+      muted = true;
+      for (let i = 75; i < 110; i++) q.push(sample(i));
+      expect(q.hasLookahead).toBe(true);
+      expect(q.lastSentPTS).toBeLessThanOrEqual(1.24);
+    } finally { q.reset(); }
+  });
+
   it.each([true,false])('recovers the previous timeline only with new evidence (burst: %s)', burst => {
     const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
     try {

@@ -51,13 +51,21 @@ interface DemuxerMessage {
 }
 
 interface WorkerContext {
-  postMessage(message: DemuxerMessage, transfer?: Transferable[]): void;
+  postMessage(message: DemuxerMessage | { type: 'MEDIA_BATCH'; packets: DemuxerMessage[] }, transfer?: Transferable[]): void;
 }
 
 const workerCtx = self as unknown as WorkerContext;
 let lastMediaPTS: number | null = null;
 let nextRenditionStart: number | null = null;
 let renditionOffset = 0;
+
+// For a small complete live segment, transfer its backing store once. Views
+// within the same message share that store and the codec description.
+interface MediaBatch {
+  packets: DemuxerMessage[];
+  buffers: Set<ArrayBuffer>;
+}
+let liveBatch: MediaBatch | undefined;
 
 function sendMedia(message: DemuxerMessage, transfer?: Transferable[]) {
   // Share one offset across audio and video to retain their relative timing.
@@ -67,7 +75,12 @@ function sendMedia(message: DemuxerMessage, transfer?: Transferable[]) {
   }
   message.pts += renditionOffset;
   lastMediaPTS = Math.max(lastMediaPTS ?? message.pts, message.pts);
-  workerCtx.postMessage(message, transfer);
+  if (liveBatch) {
+    liveBatch.packets.push(message);
+    liveBatch.buffers.add(message.data.buffer as ArrayBuffer);
+  } else {
+    workerCtx.postMessage(message, transfer);
+  }
 }
 
 interface DemuxerConfig {
@@ -229,7 +242,18 @@ self.onmessage = (e: MessageEvent) => {
         if (startsWithFmp4Box(bytes)) {
           if (isFMP4Stream !== true) rawStartTime = performance.now();
           isFMP4Stream = true;
-          readFmp4Boxes(bytes, true);
+          if (e.data.batchLive && bytes.byteLength <= 512 * 1024) {
+            liveBatch = { packets: [], buffers: new Set() };
+          }
+          try {
+            readFmp4Boxes(bytes, true);
+          } finally {
+            const batch = liveBatch;
+            liveBatch = undefined;
+            if (batch?.packets.length) {
+              workerCtx.postMessage({ type: 'MEDIA_BATCH', packets: batch.packets }, [...batch.buffers]);
+            }
+          }
         } else {
           demuxSegment(data);
         }
@@ -984,7 +1008,7 @@ function deliverFMP4Frame(data: Uint8Array, isKeyframe: boolean, ptsSeconds?: nu
   // clock only when timing metadata is unavailable.
   const timeSeconds = ptsSeconds !== undefined ? ptsSeconds : (performance.now() - rawStartTime) / 1000;
 
-  const transferableBuffer = data.slice().buffer;
+  const payload = liveBatch ? data : data.slice();
   
   const msg: {
     type: 'VIDEO';
@@ -998,7 +1022,7 @@ function deliverFMP4Frame(data: Uint8Array, isKeyframe: boolean, ptsSeconds?: nu
     type: 'VIDEO',
     codec: config.videoCodec,
     pts: timeSeconds,
-    data: new Uint8Array(transferableBuffer),
+    data: payload,
     isKeyframe,
   };
   
@@ -1012,7 +1036,7 @@ function deliverFMP4Frame(data: Uint8Array, isKeyframe: boolean, ptsSeconds?: nu
     if (currentParsedCodec) msg.parsedCodec = currentParsedCodec;
   }
   
-  sendMedia(msg, [transferableBuffer]);
+  sendMedia(msg, [payload.buffer as ArrayBuffer]);
 }
 
 /** Wrap a raw fMP4 AAC sample in ADTS and deliver it to the audio pipeline. */

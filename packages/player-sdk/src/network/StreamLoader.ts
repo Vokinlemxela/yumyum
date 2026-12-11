@@ -3,6 +3,8 @@ import { MockStreamGenerator } from './MockStreamGenerator.js';
 import { IStreamLoader, LoaderDeps, LoaderKind, SegmentMeta, WallClockRange } from './IStreamLoader.js';
 import { QualityLevel, QualitySource } from '../quality/QualitySource.js';
 
+class LiveMediaTimeout extends Error {}
+
 export interface Segment {
   url: string;
   duration: number;
@@ -564,7 +566,7 @@ export class StreamLoader implements IStreamLoader, QualitySource {
 
   // A few slow cameras can occupy every HTTP/1.1 connection on the origin.
   // Cancel only this attempt and retry once at the back of the browser queue.
-  private async liveRead<T>(url: string, read: (response: Response) => Promise<T>): Promise<T> {
+  private async liveRead<T>(url: string, read: (response: Response) => Promise<T>, refreshOnTimeout = false): Promise<T> {
     const parent = this.getAbortSignal();
     const budget = this.deps.liveRequestTimeoutMs;
     if (!this.isLive || !budget || !Number.isFinite(budget) || budget <= 0) {
@@ -581,6 +583,7 @@ export class StreamLoader implements IStreamLoader, QualitySource {
         return await read(response);
       } catch (error) {
         if (parent.aborted || !child.signal.aborted) throw error;
+        if (refreshOnTimeout) throw new LiveMediaTimeout('Live media request timed out');
         if (attempt) throw new Error('Live HLS request timed out');
       } finally {
         clearTimeout(timer);
@@ -589,16 +592,45 @@ export class StreamLoader implements IStreamLoader, QualitySource {
     }
   }
 
-  private async refreshPlaylist(): Promise<void> {
+  private async refreshPlaylist(): Promise<boolean> {
     const generation = this.loopGeneration;
-    if (!this.playlistUrl || this.playlistUrl.startsWith('mock://') || this.playlistUrl.includes('mock://')) return;
+    if (!this.playlistUrl || this.isMockPlaylist()) return false;
     try {
       const text = await this.liveRead(this.playlistUrl, async res => res.ok ? res.text() : null);
-      if (text !== null && generation === this.loopGeneration) this.parseM3U8(text, this.playlistUrl);
+      if (text !== null && generation === this.loopGeneration) {
+        this.parseM3U8(text, this.playlistUrl);
+        // A new playlist can confirm that the source is publishing faster
+        // than the client is fetching, even when playback has no runway.
+        if (this.isLive && this.currentSegmentIndex + 1 < this.segments.length && this.deps.onLiveBacklog) {
+          const available = this.segments.slice(this.currentSegmentIndex);
+          if (available.every(s => !s.discontinuity && Number.isFinite(s.duration) && s.duration > 0)) {
+            this.deps.onLiveBacklog(available.reduce((sum, s) => sum + s.duration, 0));
+          }
+        }
+        return true;
+      }
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') return;
-      this.logger.error('Failed to refresh live playlist:', err);
+      if (!(err instanceof Error && err.name === 'AbortError')) this.logger.error('Failed to refresh live playlist:', err);
     }
+    return false;
+  }
+
+  private async recoverLiveMedia(segment: Segment, generation: number, expired: boolean,
+    schedule: (delay: number) => void) {
+    // A retry of a queued or evicted URI can consume the entire live window.
+    // Re-read the manifest before deciding whether that URI is still useful.
+    this.consecutiveFailures++;
+    const refreshed = await this.refreshPlaylist();
+    if (generation !== this.loopGeneration) return;
+    if (refreshed && this.segments.length) {
+      const previous = this.segments.indexOf(segment);
+      const edge = this.liveStartIndex();
+      this.currentSegmentIndex = Math.max(this.currentSegmentIndex, edge,
+        previous + (expired ? 1 : 0));
+    }
+    const delay = this.consecutiveFailures === 1 ? 0 :
+      Math.min(1500, 200 * 2 ** Math.min(3, this.consecutiveFailures - 2));
+    schedule(delay);
   }
 
   /** Mock streams synthesize packets locally and have no real network cushion. */
@@ -736,6 +768,7 @@ export class StreamLoader implements IStreamLoader, QualitySource {
           this.logger.debug('Segment download fetch aborted successfully.');
           return;
         }
+        if (gen !== this.loopGeneration) return;
         this.consecutiveFailures++;
         this.logger.error(`Network error downloading segment: ${segment.url}`, err);
         const backoff = Math.min(5000, 500 * Math.pow(2, this.consecutiveFailures - 1));
@@ -777,6 +810,11 @@ export class StreamLoader implements IStreamLoader, QualitySource {
         this.logger.debug('Mock stream reached end of segments list. Looping back to segment 0.');
         this.currentSegmentIndex = 0;
       } else if (this.isLive) {
+        const delay = this.deps.livePlaylistDelayMs?.() ?? 0;
+        if (delay > 0) {
+          scheduleNext(delay);
+          return;
+        }
         // Refresh live playlist to look for newly appended segments
         await this.refreshPlaylist();
         if (gen !== this.loopGeneration) return;
@@ -821,7 +859,17 @@ export class StreamLoader implements IStreamLoader, QualitySource {
     } else {
       try {
         const startTime = performance.now();
-        const buffer = await this.liveRead(activeSegment.url, async res => res.ok ? res.arrayBuffer() : null);
+        const timedLive = this.isLive && Number(this.deps.liveRequestTimeoutMs) > 0;
+        let expired = false;
+        const buffer = await this.liveRead(activeSegment.url, async res => {
+          expired = res.status === 404 || res.status === 410;
+          return res.ok ? res.arrayBuffer() : null;
+        }, timedLive);
+        if (gen !== this.loopGeneration) return;
+        if (timedLive && expired) {
+          await this.recoverLiveMedia(activeSegment, gen, true, scheduleNext);
+          return;
+        }
         let isValid = false;
 
         if (buffer) {
@@ -910,6 +958,11 @@ export class StreamLoader implements IStreamLoader, QualitySource {
       } catch (err: unknown) {
         if (err instanceof Error && err.name === 'AbortError') {
           this.logger.debug('Segment download fetch aborted successfully.');
+          return;
+        }
+        if (gen !== this.loopGeneration) return;
+        if (err instanceof LiveMediaTimeout) {
+          await this.recoverLiveMedia(activeSegment, gen, false, scheduleNext);
           return;
         }
         this.consecutiveFailures++;

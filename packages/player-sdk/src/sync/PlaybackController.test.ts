@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PlaybackController } from './PlaybackController.js';
+import { LivePacketQueue } from './LivePacketQueue.js';
 import { Logger } from '../utils/Logger.js';
 
 // PlaybackController.start() schedules a tick via requestAnimationFrame, which
@@ -987,12 +988,136 @@ describe('PlaybackController signals interval', () => {
 
 
 describe('paced live wall clock', () => {
+  it('paints progress when all 49 decoder outputs precede the packet catch-up clock', () => {
+    vi.useFakeTimers({ now: 0 });
+    const paint = vi.fn();
+    let busy = false;
+    const q: LivePacketQueue = new LivePacketQueue(packet => {
+      c.enqueueFrame({ pts: packet.pts, duration: .04, isKeyframe: packet.isKeyframe,
+        data: { timestamp: packet.pts * 1e6, close: vi.fn() } as unknown as VideoFrame });
+    }, () => busy, vi.fn(), pts => c.catchUpLive(pts), () => true);
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => q);
+    c.duration = Infinity;
+    try {
+      c.start();
+      const send = (i: number) => q.push({ type: 'VIDEO', codec: 'h264', pts: i / 25,
+        data: new Uint8Array(1), isKeyframe: i === 0 });
+      send(0);
+      c['tick']();
+      busy = true;
+      for (let i = 1; i <= 49; i++) send(i);
+      vi.advanceTimersByTime(2600);
+      busy = false;
+      for (let n = 0; n < 10; n++) {
+        vi.advanceTimersByTime(16);
+        c['tick']();
+      }
+      expect(c.getDiagnostics().decodedFrames).toBe(50);
+      expect(c.getDiagnostics().frameDrops.preroll).toBe(0);
+      expect(paint.mock.calls.length).toBeGreaterThan(1);
+      expect(paint.mock.calls.at(-1)![0].timestamp).toBe(1_960_000);
+      expect(c.getCurrentTime()).toBeCloseTo(2.76);
+    } finally { c.destroy(); q.reset(); vi.useRealTimers(); }
+  });
+
+  it.each(['audio', 'archive', 'rendition'])('retains a strict %s boundary', mode => {
+    const paint = vi.fn();
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => mode !== 'audio');
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => q);
+    c.duration = mode === 'archive' ? 60 : Infinity;
+    try {
+      c.start();
+      q.push({ type: 'VIDEO', codec: 'h264', pts: 0, data: new Uint8Array(1), isKeyframe: true });
+      if (mode === 'rendition') c.seek(4);
+      c.catchUpLive(3);
+      const data = { close: vi.fn() } as unknown as VideoFrame;
+      c.enqueueFrame({ pts: mode === 'rendition' ? 3.5 : 2.9, duration: .04, data });
+      c['tick']();
+      expect(data.close).toHaveBeenCalledOnce();
+      expect(paint).not.toHaveBeenCalled();
+    } finally { c.destroy(); q.reset(); }
+  });
+
+  it('keeps the newest available picture across repeated wall catch-ups, then returns to normal deadlines', () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const paint = vi.fn();
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => q);
+    c.duration = Infinity;
+    const push = (pts: number) => {
+      const data = { close: vi.fn() } as unknown as VideoFrame;
+      c.enqueueFrame({ pts, duration: .04, data });
+      return data;
+    };
+    try {
+      q.push({ type: 'VIDEO', codec: 'h264', pts: 0, data: new Uint8Array(1), isKeyframe: true });
+      c.start();
+      push(0);
+      c['tick']();
+      for (let i = 1; i <= 5; i++) {
+        now.mockReturnValue(1000 + (i + 2) * 1000);
+        const old = push(i);
+        c.catchUpLive(i + 2);
+        const latest = push(i + .36);
+        const reordered = push(i + .32);
+        c['tick']();
+        expect(paint).toHaveBeenLastCalledWith(latest);
+        expect(c.getCurrentTime()).toBeCloseTo(i + 2);
+        for (const f of [old, latest, reordered]) expect(f.close).toHaveBeenCalledOnce();
+      }
+      const duplicate = push(5.36);
+      const current = push(7), future = push(7.04);
+      c['tick']();
+      expect(duplicate.close).toHaveBeenCalledOnce();
+      expect(paint).toHaveBeenLastCalledWith(current);
+      expect(future.close).not.toHaveBeenCalled();
+      for (let i = 1; i <= 25; i++) {
+        now.mockReturnValue(8000 + i * 40);
+        if (i > 1) push(7 + i / 25);
+        c['tick']();
+      }
+      expect(c.getDiagnostics()).toMatchObject({
+        renderedFrames: 32, queueLength: 0, frameDrops: { preroll: 0, flushed: 0 },
+      });
+      expect(future.close).toHaveBeenCalledOnce();
+      expect(c.getCurrentTime()).toBeCloseTo(8);
+    } finally { c.destroy(); q.reset(); }
+  });
+
+  it('does not consume the decode lead when the first successful frame is the second IDR', () => {
+    const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const paint = vi.fn();
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => q);
+    c.duration = Infinity;
+    c.start();
+    try {
+      q.push({ type: 'VIDEO', codec: 'h264', pts: 0, data: new Uint8Array(1), isKeyframe: true });
+      now.mockReturnValue(1780);
+      q.push({ type: 'VIDEO', codec: 'h264', pts: 1, data: new Uint8Array(1), isKeyframe: true });
+      c.enqueueFrame({ pts: 1, duration: .04, isKeyframe: true, data: { close: vi.fn() } as unknown as VideoFrame });
+      c['tick']();
+      expect(paint).not.toHaveBeenCalled();
+      now.mockReturnValue(2000);
+      c['tick']();
+      expect(paint).toHaveBeenCalledOnce();
+      expect(c.getCurrentTime()).toBeCloseTo(1);
+    } finally {
+      q.reset();
+      c.destroy();
+    }
+  });
+
   it.each([true, false])('distinguishes a delayed decoder from a gap (packets buffered: %s)', buffered => {
     const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
     const paint = vi.fn();
     const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
       new Logger('test', 'silent'), null, () => ({
-        hasVideoThrough:() => buffered, playbackFloor:() => undefined, canShowTrimmedFrame: () => false,
+        wallClock: undefined, hasVideoThrough:() => buffered, playbackFloor:() => undefined, canShowTrimmedFrame: () => false, isEarlyStart: () => false,
       }));
     c.duration = Infinity;
     c.start();
@@ -1025,7 +1150,7 @@ it('releases a decoded backlog when a delayed wall resumes at its normal packet 
   const now = vi.spyOn(performance, 'now').mockReturnValue(1000);
   const c = new PlaybackController(null, null, null, null, null, undefined, undefined, false,
     new Logger('test', 'silent'), null, () => ({
-      hasVideoThrough:() => true, playbackFloor:() => .8, canShowTrimmedFrame: () => false,
+      wallClock: undefined, hasVideoThrough:() => true, playbackFloor:() => .8, canShowTrimmedFrame: () => false, isEarlyStart: () => false,
     }));
   c.duration = Infinity;
   c.start();
@@ -1053,7 +1178,7 @@ describe('wall presentation accounting', () => {
     const paint = vi.fn();
     const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
       new Logger('test', 'silent'), null, wall ? () => ({
-        hasVideoThrough: () => true, playbackFloor: () => undefined, canShowTrimmedFrame,
+        wallClock: undefined, hasVideoThrough: () => true, playbackFloor: () => undefined, canShowTrimmedFrame, isEarlyStart: () => false,
       }) : undefined);
     const push = (pts: number) => {
       const data = { close: vi.fn() } as unknown as VideoFrame;
