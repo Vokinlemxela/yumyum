@@ -497,14 +497,19 @@ export class PlaybackController {
 
         // After skipping a GOP, the first IDR can be ready a decode window
         // early. Jumping to its PTS would consume the entire playback buffer.
-        const lead = firstFrame.isKeyframe && this.pacedWall?.() ? TimingPolicy.LIVE_DECODE_AHEAD : 0;
-        const exceedsForward = clockDiff > TimingPolicy.LIVE_FORWARD_DEADBAND + lead;
+        const wall = this.pacedWall?.();
+        const lead = firstFrame.isKeyframe && wall ? TimingPolicy.LIVE_DECODE_AHEAD : 0;
+        // A short hole can also leave an early delta at the head. Advancing
+        // to its PTS makes subsequent on-time decoder batches look late.
+        // Wait only within the packet clock's bounded decode window.
+        const exceedsForward = clockDiff > TimingPolicy.LIVE_FORWARD_DEADBAND + lead &&
+          !(this.playbackRate === 1 && wall?.isEarlyStart(firstFrame.pts));
         const exceedsBackward = lastFrameDiff < -(FRAME_LAG_THRESHOLD + TimingPolicy.LIVE_BACKWARD_PADDING);
 
         // If a previous underrun moved the display clock back, release the
         // decoded backlog as soon as paced delivery can sustain live playback.
         if (!exceedsForward && lastFrameDiff > TimingPolicy.CLOCK_RESYNC_THRESHOLD) {
-          const floor = this.pacedWall?.()?.playbackFloor(lastFrame.pts);
+          const floor = wall?.playbackFloor(lastFrame.pts);
           if (floor !== undefined && floor - currentClock > TimingPolicy.CLOCK_RESYNC_THRESHOLD) {
             this.mediaStartClock = currentClock = floor;
             this.playStartTime = nowWall;
@@ -515,7 +520,7 @@ export class PlaybackController {
         // During a display stall, the packet clock can keep advancing while
         // decoding is delayed. Rewinding to the oldest decoded frame here
         // permanently adds the entire stall to the wall's latency.
-        if (!this.recoveringWall && (exceedsForward || (exceedsBackward && !this.pacedWall?.()?.hasVideoThrough(currentClock)))) {
+        if (!this.recoveringWall && (exceedsForward || (exceedsBackward && !wall?.hasVideoThrough(currentClock)))) {
           const cooldownElapsed = nowWall - this.lastCorrectionTime;
           // Bypass cooldown for large discontinuities (exceeding CLOCK_RESYNC_THRESHOLD = 150ms)
           const isDiscontinuity = Math.abs(clockDiff) > TimingPolicy.CLOCK_RESYNC_THRESHOLD;

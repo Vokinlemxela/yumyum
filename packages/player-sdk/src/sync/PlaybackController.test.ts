@@ -988,6 +988,50 @@ describe('PlaybackController signals interval', () => {
 
 
 describe('paced live wall clock', () => {
+  it('does not advance a muted wall to a predecoded delta after a gap', () => {
+    const start = 3000; // Past the initial correction cooldown.
+    const now = vi.spyOn(performance, 'now').mockReturnValue(start);
+    const paint = vi.fn();
+    const q = new LivePacketQueue(vi.fn(), () => false, vi.fn(), vi.fn(), () => true);
+    const c = new PlaybackController(null, paint, null, null, null, undefined, undefined, false,
+      new Logger('test', 'silent'), null, () => q);
+    const push = (pts: number) => c.enqueueFrame({
+      pts, duration: .04, isKeyframe: pts === 0,
+      data: { timestamp: pts * 1e6, close: vi.fn() } as unknown as VideoFrame,
+    });
+    try {
+      q.push({ type: 'VIDEO', codec: 'h264', pts: 0, data: new Uint8Array(1), isKeyframe: true });
+      c.start();
+      push(0);
+      c['tick']();
+      // After a short hole the decoder is 120 ms ahead of playout. Its
+      // following callbacks arrive in pairs, still before their deadlines.
+      now.mockReturnValue(start + 40);
+      push(.16);
+      c['tick']();
+      const afterGap = c.getCurrentTime();
+      for (let ms = 50; ms <= 1000; ms += 10) {
+        now.mockReturnValue(start + ms);
+        if (ms >= 160 && ms < 960 && ms % 80 === 0) {
+          push((ms + 40) / 1000);
+          push((ms + 80) / 1000);
+        }
+        c['tick']();
+      }
+      expect(c.getDiagnostics()).toMatchObject({
+        decodedFrames: 22, renderedFrames: 22, frameDrops: { late: 0, superseded: 0 },
+      });
+      expect(afterGap).toBeCloseTo(.04);
+      expect(c.getCurrentTime()).toBeCloseTo(1);
+
+      // A real jump outside the decode window must still resynchronise.
+      push(2);
+      c['tick']();
+      expect(c.getCurrentTime()).toBeCloseTo(2);
+      expect(paint).toHaveBeenCalledTimes(23);
+    } finally { c.destroy(); q.reset(); }
+  });
+
   it('paints progress when all 49 decoder outputs precede the packet catch-up clock', () => {
     vi.useFakeTimers({ now: 0 });
     const paint = vi.fn();
