@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { PCMAudioWorklet } from './PCMAudioWorklet.js';
 import { Logger } from '../utils/Logger.js';
 
@@ -85,10 +85,85 @@ describe('PCMAudioWorklet fallback decode pipeline', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     const g = globalThis as Record<string, unknown>;
     g.window = savedWindow;
     g.AudioWorkletNode = savedWorkletNode;
     (g.URL as { createObjectURL?: unknown }).createObjectURL = savedCreateObjectURL;
+  });
+
+  function pendingWorklet(state = 'running') {
+    let resolve!: () => void;
+    let reject!: (reason: unknown) => void;
+    const pending = new Promise<void>((ok, fail) => { resolve = ok; reject = fail; });
+    const addModule = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(undefined);
+    const close = vi.spyOn(MockAudioContext.prototype, 'close');
+    const connect = vi.spyOn(MockWorkletNode.prototype, 'connect');
+    const logger = silent();
+    const error = vi.spyOn(logger, 'error');
+    const created = vi.fn();
+    (globalThis as Record<string, unknown>).window = { AudioContext: class extends MockAudioContext {
+      state = state;
+      audioWorklet = { addModule };
+      constructor() { super(); created(); }
+    } };
+    return { audio: new PCMAudioWorklet(logger), resolve, reject, addModule, close, connect, error, created };
+  }
+
+  it('shares one module load across overlapping gestures and initialization', async () => {
+    const { audio, addModule, resolve, connect } = pendingWorklet();
+    const ready = Promise.all([audio.resume(), audio.resume(), audio.initialize()]);
+    resolve();
+    await ready;
+    expect(addModule).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledOnce();
+    expect(audio.isInitializedState).toBe(true);
+    await audio.destroy();
+  });
+
+  it.each(['resolve', 'reject'] as const)('ignores late module %s after teardown', async outcome => {
+    const worklet = pendingWorklet();
+    const { audio, close, connect, error, created } = worklet;
+    const ready = audio.resume();
+    audio.decodeAndFeed(new ArrayBuffer(8), 0);
+    const teardown = Promise.all([audio.destroy(), audio.destroy()]);
+    if (outcome === 'resolve') worklet.resolve();
+    else worklet.reject(new DOMException('Module load cancelled', 'AbortError'));
+    await Promise.all([ready, teardown]);
+    await drain();
+    await audio.resume();
+    expect(close).toHaveBeenCalledOnce();
+    expect(created).toHaveBeenCalledOnce();
+    expect(connect).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(audio.isInitializedState).toBe(false);
+  });
+
+  it('observes a cancelled resume while the module is still loading', async () => {
+    const { audio, resolve, error } = pendingWorklet('suspended');
+    const resume = vi.spyOn(MockAudioContext.prototype, 'resume')
+      .mockRejectedValue(new DOMException('Context closed', 'InvalidStateError'));
+    const ready = audio.resume();
+    expect(resume).toHaveBeenCalledOnce();
+    await audio.destroy();
+    await drain();
+    resolve();
+    await ready;
+    expect(error).not.toHaveBeenCalled();
+    expect(audio.isInitializedState).toBe(false);
+  });
+
+  it('reports an active AbortError and allows a later gesture to retry', async () => {
+    const { audio, reject, error, addModule } = pendingWorklet();
+    const ready = audio.resume();
+    const failure = new DOMException('Module unavailable', 'AbortError');
+    reject(failure);
+    await expect(ready).rejects.toBe(failure);
+    expect(error).toHaveBeenCalledOnce();
+    await audio.resume();
+    expect(addModule).toHaveBeenCalledTimes(2);
+    expect(audio.isInitializedState).toBe(true);
+    await audio.destroy();
   });
 
   // Pull the WRITE messages (with their PTS) that reached the worklet.

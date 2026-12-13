@@ -212,6 +212,8 @@ export class PCMAudioWorklet {
   private workletNode: AudioWorkletNode | null = null;
   private gainNode: GainNode | null = null;
   private workletUrl: string | null = null;
+  private destroyed = false;
+  private initialization: Promise<void> | null = null;
   private isInitialized = false;
   private isWorkletAdded = false;
   private volumeLevel = 1.0;
@@ -271,8 +273,18 @@ export class PCMAudioWorklet {
   }
 
   public async initialize(sampleRate = 48000): Promise<void> {
-    if (this.isInitialized) return;
+    if (this.destroyed || this.isInitialized) return;
+    // A single gesture may deliver pointerdown and click before addModule settles.
+    if (this.initialization) return this.initialization;
+    this.initialization = this.initializeOnce(sampleRate);
+    try {
+      await this.initialization;
+    } finally {
+      this.initialization = null;
+    }
+  }
 
+  private async initializeOnce(sampleRate: number): Promise<void> {
     this.lastSeenSampleRate = sampleRate;
 
     // Standard AudioContext initialization (preserve if already created synchronously)
@@ -288,11 +300,10 @@ export class PCMAudioWorklet {
         // The processor source is bundled as a Blob URL (see constructor), so it
         // ships with the package — no external/same-origin file is required.
         await this.audioCtx.audioWorklet.addModule(this.workletUrl!);
+        if (this.destroyed) return;
         this.isWorkletAdded = true;
         this.logger.debug('AudioWorklet processor module added successfully');
       }
-
-      if (!this.audioCtx) return; // Race condition check
 
       if (!this.workletNode) {
         this.workletNode = new AudioWorkletNode(this.audioCtx, 'pcm-player-processor', {
@@ -340,6 +351,8 @@ export class PCMAudioWorklet {
       this.isInitialized = true;
       this.logger.debug('AudioWorklet initialized successfully');
     } catch (err: any) {
+      // Closing a context cancels its in-flight module fetch in Chromium.
+      if (this.destroyed) return;
       const isAutoplayBlock = err && (err.name === 'AbortError' || (err.message && err.message.includes('worklet'))) && 
                               (this.audioCtx?.state === 'suspended');
       if (isAutoplayBlock) {
@@ -358,6 +371,7 @@ export class PCMAudioWorklet {
   }
 
   public decodeAndFeed(adtsBuffer: ArrayBuffer, pts: number) {
+    if (this.destroyed) return;
     if (!this.isInitialized) {
       // Not yet initialized — trigger lazy init (will start receiving audio after init)
       this.initialize(this.lastSeenSampleRate).then(() => {
@@ -474,7 +488,8 @@ export class PCMAudioWorklet {
   }
 
   public async resume(): Promise<void> {
-    // 1. Synchronously create AudioContext if it doesn't exist yet, to capture the user gesture
+    if (this.destroyed) return;
+    // Synchronously create AudioContext if it doesn't exist yet, to capture the user gesture
     if (!this.audioCtx) {
       const rate = this.lastSeenSampleRate > 0 ? this.lastSeenSampleRate : 48000;
       this.audioCtx = new (window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext)({
@@ -483,34 +498,23 @@ export class PCMAudioWorklet {
       });
     }
 
-    // 2. Synchronously call resume() to capture the user gesture
-    let resumePromise: Promise<void> | null = null;
-    if (this.audioCtx.state === 'suspended') {
-      resumePromise = this.audioCtx.resume();
-      this.logger.debug('Synchronously invoked audioCtx.resume() to capture gesture stack');
-    }
-
-    // 3. Perform the asynchronous AudioWorklet initialization (if not done yet)
-    if (!this.isInitialized) {
-      this.logger.debug(`Lazy AudioContext activation triggered for sampleRate=${this.lastSeenSampleRate}Hz`);
-      await this.initialize(this.lastSeenSampleRate);
-    }
-
-    // 4. Await the resumption promise to ensure the state actually changes
-    if (resumePromise) {
-      try {
-        await resumePromise;
-        this.logger.debug(`AudioContext resumed successfully. State: ${this.audioCtx?.state}`);
-      } catch (err) {
-        this.logger.warn('AudioContext resume failed or was blocked:', err);
-        throw err;
-      }
+    // Capture the gesture synchronously and observe both promises immediately.
+    // Closing the context can reject resume before addModule finishes.
+    const resume = this.audioCtx.state === 'suspended' ? this.audioCtx.resume() : undefined;
+    try {
+      await Promise.all([resume, this.initialize(this.lastSeenSampleRate)]);
+    } catch (err) {
+      if (!this.destroyed) throw err;
     }
   }
 
   public async suspend(): Promise<void> {
     if (this.audioCtx && this.audioCtx.state === 'running') {
-      await this.audioCtx.suspend();
+      try {
+        await this.audioCtx.suspend();
+      } catch (err) {
+        if (!this.destroyed) throw err;
+      }
     }
   }
 
@@ -606,8 +610,15 @@ export class PCMAudioWorklet {
   }
 
   public async destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.isInitialized = false;
+    const context = this.audioCtx;
+    this.audioCtx = null;
     this.flush();
     if (this.workletNode) {
+      this.workletNode.port.onmessage = null;
+      this.workletNode.port.close?.();
       this.workletNode.disconnect();
       this.workletNode = null;
     }
@@ -615,18 +626,16 @@ export class PCMAudioWorklet {
       this.gainNode.disconnect();
       this.gainNode = null;
     }
-    if (this.audioCtx) {
-      try {
-        await this.audioCtx.close();
-      } catch (err) {
-        this.logger.error('Failed to close AudioContext in destroy:', err);
-      }
-      this.audioCtx = null;
-    }
     if (this.workletUrl) {
       URL.revokeObjectURL(this.workletUrl);
       this.workletUrl = null;
     }
-    this.isInitialized = false;
+    if (context) {
+      try {
+        await context.close();
+      } catch (err) {
+        this.logger.error('Failed to close AudioContext in destroy:', err);
+      }
+    }
   }
 }

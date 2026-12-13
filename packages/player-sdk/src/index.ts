@@ -1157,7 +1157,9 @@ export class YumYumPlayer {
     if (typeof window === 'undefined' || typeof document === 'undefined') return;
 
     const unlock = async (e: Event) => {
-      if (this.audioDeferred) return;
+      // Navigation clicks also reach idle archive tiles with no playback.
+      // play(), unmute and explicit unlockAudio() still activate audio directly.
+      if (this.audioDeferred || (this.userMuted && this.lifecycleState !== 'PLAYING')) return;
       if (this.lifecycleState === 'DESTROYED') {
         cleanup();
         return;

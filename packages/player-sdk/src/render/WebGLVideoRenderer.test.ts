@@ -198,6 +198,24 @@ describe('WebGLVideoRenderer & WebGLContextPool', () => {
     }
   });
 
+  it('does not start audio on navigation away from a muted idle archive', async () => {
+    vi.stubGlobal('window', {});
+    vi.stubGlobal('document', new EventTarget());
+    const player = new YumYumPlayer({ canvas: mockCanvas, muted: true });
+    const resume = vi.spyOn(player['audioRenderer'], 'resume').mockResolvedValue();
+    try {
+      player['lifecycleState'] = 'LOADED';
+      document.dispatchEvent(new Event('pointerdown'));
+      document.dispatchEvent(new Event('click'));
+      expect(resume).not.toHaveBeenCalled();
+      player.mute(false);
+      expect(resume).toHaveBeenCalledOnce();
+    } finally {
+      player.destroy();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps a muted live wall silent until an explicit unmute', async () => {
     const player = new YumYumPlayer({ canvas: mockCanvas, muted: true, deferMutedAudio: true });
     const internal = player as unknown as {
